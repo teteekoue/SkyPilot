@@ -1,0 +1,6 @@
+{
+  "name": "SkyPilot",
+  "description": "Agent mobile de pilotage d'écran avec bulle flottante, curseur animé et modèles IA personnalisés via API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">SkyPilot</string>
+    <string name="accessibility_service_label">SkyPilot — Contrôle d\'écran</string>
+    <string name="accessibility_service_description">Permet à SkyPilot d\'observer l\'écran actif (structure UI et captures sur Android 11+) et d\'exécuter des gestes tactiles (clic, défilement, saisie) uniquement lorsque vous lancez une tâche.</string>
+    <string name="notification_channel_name">Agent flottant SkyPilot</string>
+    <string name="notification_channel_description">Affiche l\'état de la bulle flottante et un bouton d\'arrêt d\'urgence.</string>
+    <string name="notification_title_idle">SkyPilot actif en superposition</string>
+    <string name="notification_title_running">Agent en cours d\'exécution</string>
+    <string name="notification_action_stop">Arrêter</string>
+    <string name="notification_action_open">Ouvrir</string>
+
+    <string name="nav_pilot">Piloter</string>
+    <string name="nav_models">Modèles</string>
+    <string name="nav_history">Journal</string>
+    <string name="nav_settings">Réglages</string>
+
+    <string name="hero_subtitle">Agent de contrôle d\'écran temps réel</string>
+    <string name="hero_cta_launch">Lancer l\'agent</string>
+    <string name="hero_cta_stop">Arrêt d\'urgence</string>
+    <string name="hero_cta_demo_cursor">Tester le curseur</string>
+    <string name="bubble_show">Afficher la bulle</string>
+    <string name="bubble_hide">Masquer la bulle</string>
+    <string name="task_hint">Décrivez ce que l\'agent doit faire sur l\'écran…</string>
+    <string name="voice_listening">Écoute en cours… parlez naturellement</string>
+    <string name="cd_voice_input">Dicter l\'instruction au microphone</string>
+    <string name="cd_clear_task">Effacer la consigne</string>
+    <string name="cd_hero_banner">Illustration SkyPilot d\'un curseur lumineux glissant sur des interfaces</string>
+    <string name="cd_overlay_preview">Aperçu de la bulle flottante et du curseur sur smartphone</string>
+</resources>
