@@ -542,4 +542,242 @@ class OpenAiCompatibleClientTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun `transcribeAudio sends audio wav MIME type for wav recordings`() = runTest {
+        var rawMultipart = ""
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val buf = Buffer()
+            req.body?.writeTo(buf)
+            rawMultipart = buf.readUtf8()
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body("""{"text":"Dessine un soleil"}""".toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+        val tmp = File.createTempFile("skypilot_voice", ".wav")
+        tmp.writeBytes(byteArrayOf(82, 73, 70, 70, 0, 0, 0, 0))
+        try {
+            val client = OpenAiCompatibleClient(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val res = client.transcribeAudio(
+                baseUrl = "https://api.groq.com/openai/v1",
+                apiKey = "groq-test-key",
+                model = "whisper-large-v3-turbo",
+                audioFile = tmp,
+                language = "fr",
+            )
+            assertTrue(res.isSuccess)
+            assertTrue("Expected audio/wav MIME type in multipart body", rawMultipart.contains("audio/wav"))
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun `parseActionFromContent supports draw_shape, memory_note, submit, and batches larger than 8`() {
+        val client = OpenAiCompatibleClient()
+        val house = client.parseActionFromContent(
+            """{"thought":"Maison","action":"draw_house","cx":500,"cy":600,"radius":200,"memory_note":"Kleki canvas centré en 500,600","label":"Maison"}"""
+        )
+        assertEquals("draw_shape", house.normalizedAction)
+        assertEquals("house", house.shape)
+        assertEquals(500, house.cx)
+        assertEquals(600, house.cy)
+        assertEquals(200, house.radius)
+        assertEquals("Kleki canvas centré en 500,600", house.memoryNote)
+
+        val circle = client.parseActionFromContent(
+            """{"action":"draw_shape","shape":"circle","cx":350,"cy":400,"radius":120}"""
+        )
+        assertEquals("draw_shape", circle.normalizedAction)
+        assertEquals("circle", circle.shape)
+
+        val typed = client.parseActionFromContent(
+            """{"action":"type","text":"kleki.com","submit":true}"""
+        )
+        assertEquals("type", typed.normalizedAction)
+        assertTrue(typed.submit)
+
+        val actionsJson = (1..12).joinToString(",") { i ->
+            """{"action":"tap","x":${i * 70},"y":500,"label":"T$i"}"""
+        }
+        val batch = client.parseActionFromContent("""{"action":"batch","actions":[$actionsJson]}""")
+        assertEquals("Batch must not be truncated at 8", 12, batch.actions?.size)
+    }
+
+    @Test
+    fun `requestNextAction auto-normalizes raw pixels and fractions and injects memoryContext and ratio`() = runTest {
+        var capturedUser = ""
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val buf = Buffer()
+            req.body?.writeTo(buf)
+            val json = JSONObject(buf.readUtf8())
+            capturedUser = json.getJSONArray("messages").getJSONObject(1).getString("content")
+            val body = """{"choices":[{"message":{"content":"{\"thought\":\"OK\",\"action\":\"tap\",\"x\":540,\"y\":1800,\"label\":\"Bouton\"}"}}]}"""
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+        val snapshot = sampleSnapshot().copy(hasCalibrationGrid = true)
+        val client = OpenAiCompatibleClient(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val res = client.requestNextAction(
+            baseUrl = "https://api.arena.ai/v1",
+            apiKey = "key",
+            model = "gpt-6-luna",
+            userGoal = "Continue le dessin",
+            snapshot = snapshot,
+            recentHistory = emptyList(),
+            steeringNote = null,
+            supportsVision = false,
+            includeUiHierarchy = true,
+            temperature = 0.2f,
+            maxTokens = 1024,
+            systemPromptAddon = "",
+            memoryContext = "Faits & préférences durables :\n- Kleki est déjà ouvert",
+        )
+        assertTrue(res.isSuccess)
+        val cmd = res.getOrThrow()
+        assertEquals(500, cmd.x) // 540 / 1080 * 1000
+        assertEquals(750, cmd.y) // 1800 / 2400 * 1000
+        assertTrue("Prompt should include memoryContext", capturedUser.contains("Kleki est déjà ouvert"))
+        assertTrue("Prompt should note calibration grid", capturedUser.contains("0..1000"))
+        assertTrue("Prompt should note L/H aspect ratio", capturedUser.contains("L/H"))
+
+        // Fractional coordinates 0..1
+        val fracCmd = client.parseActionFromContent(
+            """{"action":"tap","x":0.5,"y":0.75}""",
+            screenW = snapshot.widthPx,
+            screenH = snapshot.heightPx,
+        )
+        assertEquals(500, fracCmd.x)
+        assertEquals(750, fracCmd.y)
+    }
+
+    @Test
+    fun `system prompts are task-agnostic and enforce persistence, self-repair, and visual verification`() = runTest {
+        val capturedSystems = mutableListOf<String>()
+        val capturedUsers = mutableListOf<String>()
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val buf = Buffer()
+            req.body?.writeTo(buf)
+            val json = JSONObject(buf.readUtf8())
+            val msgs = json.getJSONArray("messages")
+            capturedSystems.add(msgs.getJSONObject(0).getString("content"))
+            capturedUsers.add(msgs.getJSONObject(1).getString("content"))
+            val body = """{"choices":[{"message":{"content":"{\"thought\":\"OK\",\"action\":\"wait\"}"}}]}"""
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+        val client = OpenAiCompatibleClient(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val longHistory = (1..35).map { idx ->
+            when (idx) {
+                5 -> "RÉPARATION (1/4) : Retour arrière après erreur"
+                12 -> "Étape 12 (PLANNER): tap (Valider) -> échec (100, 200)"
+                else -> "Étape $idx (PLANNER): tap (B$idx) -> ok (500, 500)"
+            }
+        }
+        for (role in listOf("PLANNER", "DECISION", "SINGLE")) {
+            val res = client.requestNextAction(
+                baseUrl = "https://api.arena.ai/v1",
+                apiKey = "key",
+                model = "gpt-6-luna",
+                userGoal = "Effectue une longue tâche complexe",
+                snapshot = sampleSnapshot(),
+                recentHistory = longHistory,
+                steeringNote = null,
+                supportsVision = false,
+                includeUiHierarchy = false,
+                temperature = 0.2f,
+                maxTokens = 2048,
+                systemPromptAddon = "",
+                agentRole = role,
+                runDigest = "Étapes: 35 | Actions OK: 34 | Échecs: 1 | Récupérations: 1",
+            )
+            assertTrue(res.isSuccess)
+        }
+
+        for (sys in capturedSystems) {
+            val lower = sys.lowercase()
+            assertTrue("Should enforce persistence", lower.contains("persévérance"))
+            assertTrue("Should enforce self-repair", lower.contains("auto-réparation"))
+            assertTrue("Should forbid premature fail", lower.contains("aucun abandon prématuré"))
+            assertTrue("Should enforce visual validation before done", lower.contains("validation finale"))
+            assertFalse("Must not hardcode Kleki", lower.contains("kleki"))
+            assertFalse("Must not hardcode Paint", lower.contains("paint"))
+            assertFalse("Must not hardcode Excalidraw", lower.contains("excalidraw"))
+            assertFalse("Must not hardcode cpstest", lower.contains("cpstest"))
+            assertFalse("Must not hardcode maison example", lower.contains("maison + soleil"))
+            assertFalse("Must not hardcode Chrome example", lower.contains("barre d'adresse chrome"))
+        }
+
+        val plannerUser = capturedUsers[0]
+        assertTrue("Long run digest should be injected", plannerUser.contains("RÉSUMÉ DE PROGRESSION LONGUE DURÉE"))
+        assertTrue("Older entries should be compressed", plannerUser.contains("Historique compressé"))
+        assertTrue("Earlier repair highlight should be preserved", plannerUser.contains("RÉPARATION (1/4)"))
+        assertTrue("Most recent step should be retained", plannerUser.contains("Étape 35"))
+    }
+
+    @Test
+    fun `invalid JSON retry message stays generic without domain-specific hints`() = runTest {
+        val retryPrompts = mutableListOf<String>()
+        var callCount = 0
+        val interceptor = Interceptor { chain ->
+            callCount++
+            val req = chain.request()
+            val buf = Buffer()
+            req.body?.writeTo(buf)
+            val msgs = JSONObject(buf.readUtf8()).getJSONArray("messages")
+            if (callCount == 2) {
+                retryPrompts.add(msgs.getJSONObject(msgs.length() - 1).getString("content"))
+            }
+            val body = if (callCount == 1) {
+                """{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"""
+            } else {
+                """{"choices":[{"message":{"content":"{\"thought\":\"ok\",\"action\":\"wait\"}"}}]}"""
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+        val client = OpenAiCompatibleClient(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val res = client.requestNextAction(
+            baseUrl = "https://api.arena.ai/v1",
+            apiKey = "key",
+            model = "gpt-6-luna",
+            userGoal = "Tâche quelconque",
+            snapshot = sampleSnapshot(),
+            recentHistory = emptyList(),
+            steeringNote = null,
+            supportsVision = false,
+            includeUiHierarchy = false,
+            temperature = 0.2f,
+            maxTokens = 1024,
+            systemPromptAddon = "",
+        )
+        assertTrue(res.isSuccess)
+        assertEquals(1, retryPrompts.size)
+        val prompt = retryPrompts.first().lowercase()
+        assertTrue(prompt.contains("json valide"))
+        assertFalse("Retry prompt must not bias toward draw_shape", prompt.contains("draw_shape"))
+        assertFalse("Retry prompt must not bias toward draw_path", prompt.contains("draw_path"))
+    }
 }

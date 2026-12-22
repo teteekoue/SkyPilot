@@ -7,8 +7,10 @@ import com.example.data.network.OpenAiCompatibleClient
 import com.example.data.prefs.AppPreferences
 import com.example.data.repository.SkyPilotRepository
 import com.example.data.security.SecureKeyVault
+import com.example.service.AgentRunStatus
 import com.example.service.AgentRuntimeBridge
 import com.example.service.CursorVisualConfig
+import com.example.service.ResolvedVoiceConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +39,7 @@ class SkyPilotApp : Application() {
         repository = SkyPilotRepository(
             profileDao = db.modelProfileDao(),
             sessionDao = db.agentSessionDao(),
+            memoryDao = db.agentMemoryDao(),
             keyVault = vault,
             apiClient = client,
         )
@@ -44,6 +47,12 @@ class SkyPilotApp : Application() {
 
         appScope.launch {
             repository.ensureDefaultPresetsSeeded()
+        }
+
+        appScope.launch {
+            repository.memoryCount.collectLatest { count ->
+                AgentRuntimeBridge.setMemoryCount(count)
+            }
         }
 
         appScope.launch {
@@ -60,6 +69,29 @@ class SkyPilotApp : Application() {
             }
         }
 
+        AgentRuntimeBridge.onResolveVoiceConfig = {
+            val s = preferences.settings.first()
+            val model = s.voiceSttModel.trim()
+            val isLocal = model.isBlank() || model.equals("Android local", ignoreCase = true)
+            if (isLocal) {
+                ResolvedVoiceConfig(useCloudStt = false)
+            } else {
+                val profile = repository.getProfileById(s.voiceProfileId)
+                val key = profile?.let { repository.getApiKey(it.id) }.orEmpty()
+                if (profile != null && (profile.presetId == "ollama" || key.isNotBlank())) {
+                    ResolvedVoiceConfig(
+                        useCloudStt = true,
+                        providerName = profile.name,
+                        baseUrl = profile.baseUrl,
+                        apiKey = key,
+                        model = model,
+                    )
+                } else {
+                    ResolvedVoiceConfig(useCloudStt = false)
+                }
+            }
+        }
+
         AgentRuntimeBridge.onStopTaskFromOverlay = {
             agentEngine.stopCurrent()
         }
@@ -73,7 +105,7 @@ class SkyPilotApp : Application() {
                 val err = agentEngine.startTaskWithSettings(goal, active, settings)
                 if (err != null) {
                     AgentRuntimeBridge.setStatus(
-                        com.example.service.AgentRunStatus.ERROR,
+                        AgentRunStatus.ERROR,
                         thought = err,
                         error = err,
                     )

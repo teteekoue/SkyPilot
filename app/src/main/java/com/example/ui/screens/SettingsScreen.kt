@@ -24,9 +24,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -37,16 +41,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.db.AgentMemoryEntity
 import com.example.data.prefs.AgentSettings
 import com.example.data.prefs.CursorColorPreset
 import com.example.ui.components.GlassCard
@@ -55,15 +65,28 @@ import com.example.ui.components.StatusPill
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.EmeraldReady
 import com.example.ui.theme.ThemeMode
+import java.text.SimpleDateFormat
+import java.util.Locale
 import kotlin.math.roundToInt
+
+private enum class SettingsTab(val label: String, val icon: ImageVector) {
+    GENERAL("Général", Icons.Filled.Tune),
+    MEMORY("Mémoire", Icons.Filled.Psychology),
+}
 
 @Composable
 fun SettingsScreen(
     settings: AgentSettings,
+    memories: List<AgentMemoryEntity> = emptyList(),
     overlayGranted: Boolean,
     accessibilityEnabled: Boolean,
+    accessibilityEnabledInSettings: Boolean = accessibilityEnabled,
+    batteryUnrestricted: Boolean = false,
+    micGranted: Boolean,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit = {},
+    onPermissionsChanged: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onCursorColorChange: (CursorColorPreset) -> Unit,
     onCursorScaleChange: (Float) -> Unit,
@@ -75,14 +98,63 @@ fun SettingsScreen(
     onStepDelayChange: (Int) -> Unit,
     onIncludeUiTreeChange: (Boolean) -> Unit,
     onAutoMinimizeChange: (Boolean) -> Unit,
+    onMemoryEnabledChange: (Boolean) -> Unit,
+    onCalibrationGridChange: (Boolean) -> Unit,
+    onAddMemoryFact: (String) -> Unit = {},
+    onUpdateMemory: (Long, String) -> Unit = { _, _ -> },
+    onDeleteMemory: (Long) -> Unit = {},
+    onClearMemories: () -> Unit = {},
     onNotifyMessage: (String) -> Unit,
 ) {
+    var selectedTab by remember { mutableStateOf(SettingsTab.GENERAL) }
+    var memorySearch by remember { mutableStateOf("") }
+    var memoryFilter by remember { mutableStateOf(MemoryFilterKind.ALL) }
+    var newFactDraft by remember { mutableStateOf("") }
+    var editingMemory by remember { mutableStateOf<AgentMemoryEntity?>(null) }
+    var editMemoryDraft by remember { mutableStateOf("") }
+    var showClearConfirm by remember { mutableStateOf(false) }
+    val dateFormat = remember { SimpleDateFormat("dd MMM · HH:mm", Locale.FRENCH) }
+
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         onNotifyMessage(
             if (granted) "Notifications autorisées pour le contrôle d'arrêt rapide."
             else "Notifications refusées. Vous pourrez toujours arrêter l'agent depuis la bulle."
+        )
+    }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        onPermissionsChanged()
+        onNotifyMessage(
+            if (granted) "Microphone autorisé pour la commande vocale continue."
+            else "Microphone refusé. Utilisez le clavier dans la bulle si besoin."
+        )
+    }
+
+    editingMemory?.let { mem ->
+        EditMemoryDialog(
+            memory = mem,
+            draft = editMemoryDraft,
+            onDraftChange = { editMemoryDraft = it },
+            onConfirm = {
+                onUpdateMemory(mem.id, editMemoryDraft)
+                editingMemory = null
+            },
+            onDismiss = { editingMemory = null },
+        )
+    }
+
+    if (showClearConfirm) {
+        ClearMemoriesConfirmDialog(
+            count = memories.size,
+            onConfirm = {
+                onClearMemories()
+                showClearConfirm = false
+            },
+            onDismiss = { showClearConfirm = false },
         )
     }
 
@@ -93,9 +165,100 @@ fun SettingsScreen(
     ) {
         item {
             SectionHeader(
-                title = "Réglages & Permissions",
-                subtitle = "Contrôle de la bulle, du curseur et des garde-fous",
+                title = "Réglages",
+                subtitle = if (selectedTab == SettingsTab.GENERAL) {
+                    "Permissions, curseur, sécurité et thème"
+                } else {
+                    "Consultez et gérez ce que l'agent retient"
+                },
             )
+        }
+
+        // Sleek segmented tab switcher inside Settings
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SettingsTab.entries.forEach { tab ->
+                        val active = selectedTab == tab
+                        val labelText = if (tab == SettingsTab.MEMORY && memories.isNotEmpty()) {
+                            "${tab.label} (${memories.size})"
+                        } else {
+                            tab.label
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { selectedTab = tab }
+                                .testTag("settings_tab_${tab.name}"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                            else Color.Transparent,
+                            border = if (active) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                            else null,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = null,
+                                    tint = if (active) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = labelText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (active) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (selectedTab == SettingsTab.MEMORY) {
+            memorySettingsTabItems(
+                memories = memories,
+                memoryEnabled = settings.memoryEnabled,
+                searchQuery = memorySearch,
+                activeFilter = memoryFilter,
+                newFactDraft = newFactDraft,
+                dateFormat = dateFormat,
+                onMemoryEnabledChange = onMemoryEnabledChange,
+                onSearchQueryChange = { memorySearch = it },
+                onFilterChange = { memoryFilter = it },
+                onNewFactDraftChange = { newFactDraft = it },
+                onAddFact = {
+                    if (newFactDraft.isNotBlank()) {
+                        onAddMemoryFact(newFactDraft)
+                        newFactDraft = ""
+                    }
+                },
+                onEditMemory = { mem ->
+                    editingMemory = mem
+                    editMemoryDraft = mem.content
+                },
+                onDeleteMemory = onDeleteMemory,
+                onRequestClearAll = { showClearConfirm = true },
+            )
+            return@LazyColumn
         }
 
         // Permissions Card with Preview Art
@@ -140,7 +303,11 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Service d'accessibilité", style = MaterialTheme.typography.titleSmall)
                         StatusPill(
-                            label = if (accessibilityEnabled) "Actif" else "Désactivé",
+                            label = when {
+                                accessibilityEnabled -> "Actif et connecté"
+                                accessibilityEnabledInSettings -> "Coupé par le système — réactivez"
+                                else -> "Désactivé"
+                            },
                             dotColor = if (accessibilityEnabled) EmeraldReady else AmberWarn,
                         )
                     }
@@ -149,7 +316,7 @@ fun SettingsScreen(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.height(48.dp).testTag("open_accessibility_settings_button"),
                     ) {
-                        Text(if (accessibilityEnabled) "Gérer" else "Activer")
+                        Text(if (accessibilityEnabled) "Gérer" else if (accessibilityEnabledInSettings) "Réparer" else "Activer")
                     }
                 }
 
@@ -179,6 +346,64 @@ fun SettingsScreen(
                         modifier = Modifier.height(48.dp).testTag("open_overlay_settings_button"),
                     ) {
                         Text(if (overlayGranted) "Gérer" else "Autoriser")
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // Microphone Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Mic,
+                        contentDescription = null,
+                        tint = if (micGranted) EmeraldReady else AmberWarn,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Microphone (voix continue)", style = MaterialTheme.typography.titleSmall)
+                        StatusPill(
+                            label = if (micGranted) "Autorisé" else "Requis pour parler",
+                            dotColor = if (micGranted) EmeraldReady else AmberWarn,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.height(48.dp).testTag("request_mic_permission_button"),
+                    ) {
+                        Text(if (micGranted) "OK" else "Autoriser")
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // Battery / Background Stability Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.BatteryChargingFull,
+                        contentDescription = null,
+                        tint = if (batteryUnrestricted) EmeraldReady else AmberWarn,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Batterie (anti-coupure)", style = MaterialTheme.typography.titleSmall)
+                        StatusPill(
+                            label = if (batteryUnrestricted) "Sans restriction" else "Optimisée (risque de coupure)",
+                            dotColor = if (batteryUnrestricted) EmeraldReady else AmberWarn,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenBatterySettings,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.height(48.dp).testTag("open_battery_settings_button"),
+                    ) {
+                        Text(if (batteryUnrestricted) "OK" else "Régler")
                     }
                 }
 
@@ -301,18 +526,40 @@ fun SettingsScreen(
                     checked = settings.autoMinimizeOnLaunch,
                     onCheckedChange = onAutoMinimizeChange,
                 )
-                SliderRow(
-                    label = "Étapes maximum par tâche",
-                    valueText = "${settings.maxStepsPerTask}",
-                    value = settings.maxStepsPerTask.toFloat(),
-                    range = 5f..50f,
-                    onValueChange = { onMaxStepsChange(it.roundToInt()) },
+                SwitchRow(
+                    title = "Mémoire persistante inter-tâches",
+                    subtitle = "Retient vos tâches récentes et préférences d'une session à l'autre",
+                    checked = settings.memoryEnabled,
+                    onCheckedChange = onMemoryEnabledChange,
                 )
+                SwitchRow(
+                    title = "Grille de calibration IA (0..1000)",
+                    subtitle = "Repères invisibles ajoutés sur la capture envoyée au modèle pour des clics et dessins ultra-précis",
+                    checked = settings.calibrationGridEnabled,
+                    onCheckedChange = onCalibrationGridChange,
+                )
+                SwitchRow(
+                    title = "Aucune limite de tours (mode autonome)",
+                    subtitle = "L'agent continue jusqu'à la fin réelle de la tâche (recommandé pour les dessins complexes)",
+                    checked = settings.maxStepsPerTask <= 0,
+                    onCheckedChange = { unlimited ->
+                        onMaxStepsChange(if (unlimited) 0 else 60)
+                    },
+                )
+                if (settings.maxStepsPerTask > 0) {
+                    SliderRow(
+                        label = "Plafond personnalisé d'étapes",
+                        valueText = "${settings.maxStepsPerTask}",
+                        value = settings.maxStepsPerTask.toFloat(),
+                        range = 10f..200f,
+                        onValueChange = { onMaxStepsChange(it.roundToInt()) },
+                    )
+                }
                 SliderRow(
                     label = "Délai entre deux actions",
                     valueText = "${settings.stepDelayMs} ms",
                     value = settings.stepDelayMs.toFloat(),
-                    range = 150f..2500f,
+                    range = 60f..2500f,
                     onValueChange = { onStepDelayChange(it.roundToInt()) },
                 )
             }

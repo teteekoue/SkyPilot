@@ -11,6 +11,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -38,9 +39,11 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.network.OpenAiCompatibleClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +65,7 @@ class FloatingAgentService : Service() {
     private var dockMicBtn: ImageButton? = null
     private var dockKeyboardBtn: ImageButton? = null
     private var dockClearAnnBtn: ImageButton? = null
+    private var dockCloseBtn: ImageButton? = null
     private var statusHudView: LinearLayout? = null
     private var panelView: View? = null
     private var confirmView: View? = null
@@ -93,6 +97,12 @@ class FloatingAgentService : Service() {
     private var snapAnimator: ValueAnimator? = null
     private var autoHideHudJob: Job? = null
     private var voiceRestartJob: Job? = null
+    private var voiceCaptureEngine: VoiceCaptureEngine? = null
+    private val sttClient by lazy { OpenAiCompatibleClient() }
+    private var activeCloudVoiceConfig: ResolvedVoiceConfig? = null
+    private var isTranscribingCloudAudio = false
+    private var overlayHiddenForCapture = false
+    private var captureRestoreWatchdogJob: Job? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var ttsReady = false
@@ -107,8 +117,9 @@ class FloatingAgentService : Service() {
         density = resources.displayMetrics.density
         bubbleSizePx = (78 * density).toInt()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        voiceCaptureEngine = VoiceCaptureEngine(cacheDir, scope)
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification(AgentRuntimeBridge.state.value))
+        startForegroundSafely(includeMicrophone = hasMicPermission())
 
         if (!Settings.canDrawOverlays(this)) {
             stopSelf()
@@ -122,8 +133,137 @@ class FloatingAgentService : Service() {
         setupActionDockOverlay()
         setupExpandedPanel()
         setupConfirmOverlay()
+
+        setOverlayWanted(this, true)
+        AgentRuntimeBridge.onSetOverlayHiddenForCapture = { hidden ->
+            setOverlayHiddenForCapture(hidden)
+        }
         AgentRuntimeBridge.setOverlayActive(true)
         observeRuntimeState()
+    }
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun startForegroundSafely(includeMicrophone: Boolean) {
+        val notification = buildNotification(AgentRuntimeBridge.state.value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val type = if (includeMicrophone) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+            }.onFailure {
+                // Fallback safely to specialUse if the OS restricts microphone FGS promotion right now
+                runCatching {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                    )
+                }.onFailure {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun setOverlayHiddenForCapture(hidden: Boolean) {
+        captureRestoreWatchdogJob?.cancel()
+        captureRestoreWatchdogJob = null
+        overlayHiddenForCapture = hidden
+        if (hidden) {
+            bubbleView?.alpha = 0f
+            dockView?.alpha = 0f
+            statusHudView?.alpha = 0f
+            panelView?.alpha = 0f
+            if (::cursorView.isInitialized) {
+                cursorView.alpha = 0f
+            }
+            // Hard safety watchdog: even if a ROM hangs takeScreenshot, never stay invisible > 4s.
+            captureRestoreWatchdogJob = scope.launch {
+                delay(4000L)
+                if (overlayHiddenForCapture) {
+                    ensureOverlaysAttachedAndVisible()
+                }
+            }
+        } else {
+            restoreOverlayAlphaAndVisibility()
+        }
+    }
+
+    private fun restoreOverlayAlphaAndVisibility() {
+        overlayHiddenForCapture = false
+        bubbleView?.let {
+            it.alpha = if (isPanelExpanded) 0.9f else 1f
+            it.visibility = View.VISIBLE
+        }
+        dockView?.let {
+            it.alpha = 1f
+            it.visibility = if (isPanelExpanded) View.GONE else View.VISIBLE
+        }
+        statusHudView?.alpha = 1f
+        panelView?.alpha = 1f
+        if (::cursorView.isInitialized) {
+            cursorView.alpha = 1f
+        }
+    }
+
+    private fun ensureOverlaysAttachedAndVisible() {
+        if (!Settings.canDrawOverlays(this)) return
+        // Re-attach any overlay window that the OS may have detached.
+        if (!::cursorView.isInitialized) {
+            setupCursorOverlay()
+        } else if (!cursorView.isAttachedToWindow) {
+            runCatching { windowManager.addView(cursorView, cursorView.layoutParams) }
+        }
+        if (statusHudView == null || hudParams == null) {
+            setupStatusHudOverlay()
+        } else if (statusHudView?.isAttachedToWindow == false) {
+            runCatching { windowManager.addView(statusHudView, hudParams) }
+        }
+        if (bubbleView == null || bubbleParams == null) {
+            setupBubbleOverlay()
+        } else if (bubbleView?.isAttachedToWindow == false) {
+            runCatching { windowManager.addView(bubbleView, bubbleParams) }
+        }
+        if (dockView == null || dockParams == null) {
+            setupActionDockOverlay()
+        } else if (dockView?.isAttachedToWindow == false) {
+            runCatching { windowManager.addView(dockView, dockParams) }
+        }
+        if (panelView == null || panelParams == null) {
+            setupExpandedPanel()
+        } else if (panelView?.isAttachedToWindow == false) {
+            runCatching { windowManager.addView(panelView, panelParams) }
+        }
+        if (confirmView == null || confirmParams == null) {
+            setupConfirmOverlay()
+        } else if (confirmView?.isAttachedToWindow == false) {
+            runCatching { windowManager.addView(confirmView, confirmParams) }
+        }
+        restoreOverlayAlphaAndVisibility()
+        clampBubbleInsideScreen()
+        positionHudRelativeToBubble()
+        AgentRuntimeBridge.setOverlayActive(true)
+    }
+
+    private fun clampBubbleInsideScreen() {
+        val bp = bubbleParams ?: return
+        val bv = bubbleView ?: return
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        val maxX = (screenW - bubbleSizePx).coerceAtLeast(0)
+        val minY = (32f * density).toInt()
+        val maxY = (screenH - bubbleSizePx - (48f * density).toInt()).coerceAtLeast(minY)
+        bp.x = bp.x.coerceIn(0, maxX)
+        bp.y = bp.y.coerceIn(minY, maxY)
+        runCatching { windowManager.updateViewLayout(bv, bp) }
     }
 
     private fun initTextToSpeech() {
@@ -166,18 +306,40 @@ class FloatingAgentService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                setOverlayWanted(this, false)
                 AgentRuntimeBridge.onStopTaskFromOverlay?.invoke()
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_STOP_TASK_ONLY -> {
                 AgentRuntimeBridge.onStopTaskFromOverlay?.invoke()
+                ensureOverlaysAttachedAndVisible()
             }
             ACTION_EXPAND -> {
+                ensureOverlaysAttachedAndVisible()
                 setPanelExpanded(true)
+            }
+            else -> {
+                setOverlayWanted(this, true)
+                startForegroundSafely(includeMicrophone = continuousVoiceDesired && hasMicPermission())
+                ensureOverlaysAttachedAndVisible()
             }
         }
         return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        ensureOverlaysAttachedAndVisible()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep the floating bubble alive when the user swipes SkyPilot away from Recents.
+        if (isOverlayWanted(this) && Settings.canDrawOverlays(this)) {
+            ensureOverlaysAttachedAndVisible()
+            startForegroundSafely(includeMicrophone = false)
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -481,6 +643,30 @@ class FloatingAgentService : Service() {
         }
         dockClearAnnBtn = clearAnnBtn
 
+        val divider = View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = 1 * density
+                setColor(Color.parseColor("#334155"))
+            }
+        }
+
+        val closeBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_dock_close)
+            setColorFilter(Color.parseColor("#FB7185"))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#2D121D"))
+            }
+            contentDescription = "Fermer le menu flottant"
+            setOnClickListener {
+                setOverlayWanted(this@FloatingAgentService, false)
+                stopContinuousVoice()
+                AgentRuntimeBridge.onStopTaskFromOverlay?.invoke()
+                stopSelf()
+            }
+        }
+        dockCloseBtn = closeBtn
+
         dock.addView(micBtn, LinearLayout.LayoutParams(btnSize, btnSize))
         dock.addView(
             keyboardBtn,
@@ -490,6 +676,14 @@ class FloatingAgentService : Service() {
             clearAnnBtn,
             LinearLayout.LayoutParams(btnSize, btnSize).apply { topMargin = (6 * density).toInt() },
         )
+        dock.addView(
+            divider,
+            LinearLayout.LayoutParams((26 * density).toInt(), (1 * density).toInt().coerceAtLeast(1)).apply {
+                topMargin = (7 * density).toInt()
+                bottomMargin = (7 * density).toInt()
+            },
+        )
+        dock.addView(closeBtn, LinearLayout.LayoutParams(btnSize, btnSize))
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -541,10 +735,19 @@ class FloatingAgentService : Service() {
         val dv = dockView
         if (dp != null && dv != null) {
             val dockWidthEstimate = (56 * density).toInt()
+            val showClear = dockClearAnnBtn?.visibility == View.VISIBLE
+            val dockHeightEstimate = ((if (showClear) 244f else 190f) * density).toInt()
+            val screenH = resources.displayMetrics.heightPixels
+            val bottomMargin = (28f * density).toInt()
             dp.x = (bp.x + (bubbleSizePx - dockWidthEstimate) / 2)
                 .coerceIn((4f * density).toInt(), (screenW - dockWidthEstimate - (4f * density).toInt()).coerceAtLeast(0))
-            dp.y = (bp.y + bubbleSizePx + (6f * density).toInt())
-                .coerceAtMost((resources.displayMetrics.heightPixels - (180f * density).toInt()).coerceAtLeast(0))
+            val preferredBelow = bp.y + bubbleSizePx + (6f * density).toInt()
+            dp.y = if (preferredBelow + dockHeightEstimate + bottomMargin <= screenH) {
+                preferredBelow
+            } else {
+                // Flip gracefully above the orb when dragged near the bottom edge so Close stays reachable.
+                (bp.y - dockHeightEstimate - (6f * density).toInt()).coerceAtLeast((36f * density).toInt())
+            }
             runCatching { windowManager.updateViewLayout(dv, dp) }
         }
     }
@@ -665,7 +868,7 @@ class FloatingAgentService : Service() {
             gravity = Gravity.END
             setPadding(0, (10 * density).toInt(), 0, 0)
         }
-        val stopBtn = makePillButton("Arrêter", "#3B1320", "#FB7185").apply {
+        val stopBtn = makePillButton("Arrêter tâche", "#3B1320", "#FB7185").apply {
             setOnClickListener {
                 AgentRuntimeBridge.onStopTaskFromOverlay?.invoke()
             }
@@ -676,7 +879,7 @@ class FloatingAgentService : Service() {
                 val text = panelInput?.text?.toString()?.trim().orEmpty()
                 if (text.isEmpty()) return@setOnClickListener
                 val st = AgentRuntimeBridge.state.value.status
-                if (st == AgentRunStatus.THINKING || st == AgentRunStatus.ACTING || st == AgentRunStatus.PAUSED) {
+                if (isRunActive(st)) {
                     AgentRuntimeBridge.enqueueSteeringNote(text)
                 } else {
                     AgentRuntimeBridge.setStatus(
@@ -691,20 +894,8 @@ class FloatingAgentService : Service() {
             }
         }
         panelSendBtn = sendBtn
-        val hideBtn = makePillButton("Fermer bulle", "#162238", "#94A3B8").apply {
-            setOnClickListener {
-                AgentRuntimeBridge.onStopTaskFromOverlay?.invoke()
-                stopSelf()
-            }
-        }
 
-        actionsRow.addView(hideBtn)
-        actionsRow.addView(
-            stopBtn,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = (8 * density).toInt()
-            },
-        )
+        actionsRow.addView(stopBtn)
         actionsRow.addView(
             sendBtn,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -804,11 +995,13 @@ class FloatingAgentService : Service() {
             setTextColor(Color.parseColor(textHex))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            val pH = (14 * density).toInt()
-            val pV = (9 * density).toInt()
+            val pH = (16 * density).toInt()
+            val pV = (10 * density).toInt()
             setPadding(pH, pV, pH, pV)
+            minHeight = (48 * density).toInt()
+            gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                cornerRadius = 18 * density
+                cornerRadius = 22 * density
                 setColor(Color.parseColor(bgHex))
             }
             isClickable = true
@@ -826,7 +1019,7 @@ class FloatingAgentService : Service() {
                 panelInput?.post {
                     panelInput?.requestFocus()
                     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                    imm?.showSoftInput(panelInput, InputMethodManager.SHOW_IMPLICIT)
+                    imm?.showSoftInput(panelInput, 0)
                 }
             }
         } else {
@@ -845,23 +1038,121 @@ class FloatingAgentService : Service() {
     }
 
     private fun startContinuousVoice() {
-        val hasMicPerm = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMicPerm) {
-            val msg = "Micro non autorisé — utilisez le clavier ou autorisez le micro dans l'application."
+        if (!hasMicPermission()) {
+            val msg = "Micro non autorisé — ouvrez SkyPilot → Réglages pour autoriser le micro, ou utilisez le clavier."
             AgentRuntimeBridge.setStatus(
                 AgentRuntimeBridge.state.value.status,
                 thought = msg,
-                phaseLabel = "Clavier recommandé",
+                phaseLabel = "Permission micro requise",
             )
             panelThoughtText?.text = msg
             setPanelExpanded(true, focusKeyboard = true)
             return
         }
+
+        // Promote foreground service with microphone type on Android 14+ when granted
+        startForegroundSafely(includeMicrophone = true)
+
+        continuousVoiceDesired = true
+        consecutiveHardVoiceErrors = 0
+        val currentStatus = AgentRuntimeBridge.state.value.status
+        taskActiveDuringVoiceSession = isRunActive(currentStatus)
+        AgentRuntimeBridge.setContinuousVoiceActive(true)
+        AgentRuntimeBridge.setLiveVoiceTranscript("")
+
+        scope.launch {
+            val voiceCfg = runCatching {
+                AgentRuntimeBridge.onResolveVoiceConfig?.invoke()
+            }.getOrNull() ?: ResolvedVoiceConfig(useCloudStt = false)
+            if (!continuousVoiceDesired) return@launch
+
+            if (voiceCfg.useCloudStt && voiceCfg.baseUrl.isNotBlank() && voiceCfg.model.isNotBlank()) {
+                activeCloudVoiceConfig = voiceCfg
+                startCloudWhisperCapture(voiceCfg)
+            } else {
+                activeCloudVoiceConfig = null
+                startLocalSpeechFallback()
+            }
+        }
+    }
+
+    private fun startCloudWhisperCapture(cfg: ResolvedVoiceConfig) {
+        val engine = voiceCaptureEngine ?: run {
+            startLocalSpeechFallback()
+            return
+        }
+        panelThoughtText?.text = "Micro ${cfg.model.substringAfterLast('/')} actif — parlez à tout moment."
+        engine.startContinuousCapture(
+            isTtsSpeaking = { AgentRuntimeBridge.state.value.isSpeaking },
+            onAmplitude = { amp ->
+                AgentRuntimeBridge.setVoiceAmplitude(amp)
+                bubbleView?.post { bubbleView?.setVoiceAmplitude(amp) }
+            },
+            onUtteranceReady = { wavFile ->
+                scope.launch {
+                    transcribeAndDeliverWav(wavFile, cfg)
+                }
+            },
+            onStatusChanged = { statusMsg ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    if (continuousVoiceDesired && !isTranscribingCloudAudio) {
+                        panelThoughtText?.text = statusMsg
+                    }
+                }
+            },
+            onFatalError = { errMsg ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    if (!continuousVoiceDesired) return@launch
+                    // Fallback gracefully to local SpeechRecognizer if AudioRecord failed
+                    panelThoughtText?.text = "$errMsg — bascule sur reconnaissance locale…"
+                    startLocalSpeechFallback()
+                }
+            },
+        )
+    }
+
+    private suspend fun transcribeAndDeliverWav(wavFile: java.io.File, cfg: ResolvedVoiceConfig) {
+        isTranscribingCloudAudio = true
+        try {
+            AgentRuntimeBridge.setLiveVoiceTranscript("Transcription…")
+            val result = sttClient.transcribeAudio(
+                baseUrl = cfg.baseUrl,
+                apiKey = cfg.apiKey,
+                model = cfg.model,
+                audioFile = wavFile,
+                language = "fr",
+            )
+            result.fold(
+                onSuccess = { text ->
+                    consecutiveHardVoiceErrors = 0
+                    AgentRuntimeBridge.setLiveVoiceTranscript("")
+                    if (text.isNotBlank()) {
+                        handleContinuousSpokenUtterance(text)
+                    }
+                },
+                onFailure = { err ->
+                    AgentRuntimeBridge.setLiveVoiceTranscript("")
+                    consecutiveHardVoiceErrors += 1
+                    val reason = err.message ?: "Erreur STT"
+                    panelThoughtText?.text = "Whisper : $reason"
+                    if (consecutiveHardVoiceErrors >= 3 && continuousVoiceDesired) {
+                        voiceCaptureEngine?.stop()
+                        panelThoughtText?.text = "Whisper indisponible ($reason) — bascule micro local…"
+                        startLocalSpeechFallback()
+                    }
+                },
+            )
+        } finally {
+            isTranscribingCloudAudio = false
+            runCatching { wavFile.delete() }
+        }
+    }
+
+    private fun startLocalSpeechFallback() {
+        if (!continuousVoiceDesired) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            val msg = "Reconnaissance vocale indisponible — utilisez le clavier."
+            val msg = "Reconnaissance locale indisponible — configurez Groq Whisper (3 · Voix) ou utilisez le clavier."
+            stopContinuousVoice()
             panelThoughtText?.text = msg
             AgentRuntimeBridge.setStatus(
                 AgentRuntimeBridge.state.value.status,
@@ -871,13 +1162,6 @@ class FloatingAgentService : Service() {
             setPanelExpanded(true, focusKeyboard = true)
             return
         }
-
-        continuousVoiceDesired = true
-        consecutiveHardVoiceErrors = 0
-        val currentStatus = AgentRuntimeBridge.state.value.status
-        taskActiveDuringVoiceSession = isRunActive(currentStatus)
-        AgentRuntimeBridge.setContinuousVoiceActive(true)
-        AgentRuntimeBridge.setLiveVoiceTranscript("")
         startSingleListeningTurn()
     }
 
@@ -885,15 +1169,23 @@ class FloatingAgentService : Service() {
         continuousVoiceDesired = false
         taskActiveDuringVoiceSession = false
         consecutiveHardVoiceErrors = 0
+        activeCloudVoiceConfig = null
         voiceRestartJob?.cancel()
         voiceRestartJob = null
+        voiceCaptureEngine?.stop()
         runCatching {
             speechRecognizer?.stopListening()
             speechRecognizer?.cancel()
             speechRecognizer?.destroy()
         }
         speechRecognizer = null
+        AgentRuntimeBridge.setVoiceAmplitude(0f)
+        bubbleView?.setVoiceAmplitude(0f)
         AgentRuntimeBridge.setContinuousVoiceActive(false)
+        // Demote cleanly back to specialUse FGS on Android 14+ when microphone is no longer recording
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForegroundSafely(includeMicrophone = false)
+        }
     }
 
     private fun scheduleVoiceRestart(delayMs: Long) {
@@ -901,10 +1193,22 @@ class FloatingAgentService : Service() {
         voiceRestartJob?.cancel()
         voiceRestartJob = scope.launch {
             delay(delayMs)
-            if (continuousVoiceDesired) {
+            if (continuousVoiceDesired && activeCloudVoiceConfig == null) {
                 startSingleListeningTurn()
             }
         }
+    }
+
+    private fun speechErrorToFrench(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "Erreur d'enregistrement audio"
+        SpeechRecognizer.ERROR_CLIENT -> "Erreur client vocal"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Permission micro manquante"
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Réseau requis pour la dictée locale"
+        SpeechRecognizer.ERROR_NO_MATCH -> "Aucune parole détectée"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Micro occupé"
+        SpeechRecognizer.ERROR_SERVER -> "Service vocal indisponible"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Silence détecté"
+        else -> "Erreur micro (code $error)"
     }
 
     private fun startSingleListeningTurn() {
@@ -914,7 +1218,7 @@ class FloatingAgentService : Service() {
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
-                        panelThoughtText?.text = "Micro continu actif — parlez à tout moment."
+                        panelThoughtText?.text = "Micro local actif — parlez à tout moment."
                     }
 
                     override fun onBeginningOfSpeech() {}
@@ -939,7 +1243,6 @@ class FloatingAgentService : Service() {
                             }
                             SpeechRecognizer.ERROR_NO_MATCH,
                             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                                // Silence is normal in continuous mode — keep listening smoothly
                                 scheduleVoiceRestart(260L)
                             }
                             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
@@ -947,9 +1250,10 @@ class FloatingAgentService : Service() {
                             }
                             else -> {
                                 consecutiveHardVoiceErrors += 1
+                                val errLabel = speechErrorToFrench(error)
                                 if (consecutiveHardVoiceErrors >= 5) {
                                     stopContinuousVoice()
-                                    val msg = "Micro interrompu — basculez sur le clavier si besoin."
+                                    val msg = "$errLabel — utilisez le clavier ou configurez Groq Whisper."
                                     panelThoughtText?.text = msg
                                     AgentRuntimeBridge.setStatus(
                                         AgentRuntimeBridge.state.value.status,
@@ -957,7 +1261,8 @@ class FloatingAgentService : Service() {
                                         phaseLabel = "Micro arrêté",
                                     )
                                 } else {
-                                    scheduleVoiceRestart(600L)
+                                    panelThoughtText?.text = "$errLabel — nouvel essai…"
+                                    scheduleVoiceRestart(650L)
                                 }
                             }
                         }
@@ -973,7 +1278,7 @@ class FloatingAgentService : Service() {
                         if (spoken.isNotEmpty()) {
                             handleContinuousSpokenUtterance(spoken)
                         }
-                        if (continuousVoiceDesired) {
+                        if (continuousVoiceDesired && activeCloudVoiceConfig == null) {
                             scheduleVoiceRestart(240L)
                         }
                     }
@@ -1042,14 +1347,18 @@ class FloatingAgentService : Service() {
                     cursorView.applyConfig(st.cursorConfig)
                 }
 
-                // Auto-stop continuous listening when a task that was started finishes
+                // Auto-stop continuous listening when a task that was started finishes,
+                // and ALWAYS guarantee the floating bubble remains attached & visible!
                 val isActive = isRunActive(st.status)
                 if (isActive && continuousVoiceDesired) {
                     taskActiveDuringVoiceSession = true
-                } else if (!isActive && taskActiveDuringVoiceSession && continuousVoiceDesired &&
+                } else if (!isActive &&
                     (st.status == AgentRunStatus.DONE || st.status == AgentRunStatus.STOPPED || st.status == AgentRunStatus.ERROR)
                 ) {
-                    stopContinuousVoice()
+                    if (taskActiveDuringVoiceSession && continuousVoiceDesired) {
+                        stopContinuousVoice()
+                    }
+                    ensureOverlaysAttachedAndVisible()
                 }
 
                 val accent = st.cursorConfig.colorPreset.hex.toInt()
@@ -1141,7 +1450,16 @@ class FloatingAgentService : Service() {
                     panelThoughtText?.text = detail
                 }
                 panelStopBtn?.visibility = if (isActive) View.VISIBLE else View.GONE
-                panelSendBtn?.text = if (isActive) "Corriger" else "Lancer"
+                panelSendBtn?.text = if (isActive) "Guider" else "Lancer"
+                panelInput?.hint = if (isActive) {
+                    "Écrire une instruction en direct…"
+                } else {
+                    "Que doit faire l'agent ?"
+                }
+                if (!overlayHiddenForCapture) {
+                    bubbleView?.visibility = View.VISIBLE
+                    dockView?.visibility = if (isPanelExpanded) View.GONE else View.VISIBLE
+                }
 
                 // Guardrail confirmation dialog
                 val pending = st.pendingConfirmation
@@ -1153,8 +1471,10 @@ class FloatingAgentService : Service() {
                     confirmView?.visibility = View.GONE
                 }
 
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIFICATION_ID, buildNotification(st))
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification(st))
+                }
             }
         }
     }
@@ -1240,6 +1560,7 @@ class FloatingAgentService : Service() {
 
     override fun onDestroy() {
         stopContinuousVoice()
+        AgentRuntimeBridge.onSetOverlayHiddenForCapture = null
         AgentRuntimeBridge.onSpeakFeedback = null
         AgentRuntimeBridge.setSpeaking(false)
         runCatching {
@@ -1267,17 +1588,39 @@ class FloatingAgentService : Service() {
         const val ACTION_STOP_TASK_ONLY = "com.example.action.STOP_TASK"
         const val ACTION_EXPAND = "com.example.action.EXPAND_PANEL"
 
+        fun setOverlayWanted(context: Context, wanted: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_SERVICE_STATE, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_OVERLAY_WANTED, wanted)
+                .apply()
+        }
+
+        fun isOverlayWanted(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_SERVICE_STATE, Context.MODE_PRIVATE)
+                .getBoolean(KEY_OVERLAY_WANTED, false)
+
+        private const val PREFS_SERVICE_STATE = "skypilot_service_state"
+        private const val KEY_OVERLAY_WANTED = "overlay_wanted"
+
         fun start(context: Context) {
+            setOverlayWanted(context, true)
             val intent = Intent(context, FloatingAgentService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, FloatingAgentService::class.java))
+            setOverlayWanted(context, false)
+            runCatching {
+                context.stopService(Intent(context, FloatingAgentService::class.java))
+            }
         }
     }
 }

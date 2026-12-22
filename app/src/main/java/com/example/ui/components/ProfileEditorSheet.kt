@@ -84,6 +84,9 @@ fun ProfileEditorSheet(
         makeActive: Boolean,
     ) -> Unit,
     selectedModelOverride: String?,
+    hasSecretFallback: Boolean = false,
+    hasSecretKeyAvailable: Boolean = hasSecretFallback,
+    maskedSecretKey: String = "",
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var presetId by remember(editingProfile) { mutableStateOf(editingProfile?.presetId ?: "arena") }
@@ -185,46 +188,130 @@ fun ProfileEditorSheet(
                 shape = RoundedCornerShape(14.dp),
             )
 
-            OutlinedTextField(
-                value = apiKey,
-                onValueChange = { apiKey = it },
-                label = { Text(if (presetInfo.requiresApiKey) "Clé API (enregistrée sur l'appareil)" else "Clé API (optionnelle)") },
-                placeholder = { Text("Collez votre clé API (sk-…)") },
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Filled.Key, contentDescription = null) },
-                trailingIcon = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (apiKey.isNotEmpty()) {
-                            IconButton(
-                                onClick = { apiKey = "" },
-                                modifier = Modifier.testTag("profile_apikey_clear_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.DeleteOutline,
-                                    contentDescription = "Effacer la clé API",
-                                )
-                            }
-                        }
-                        IconButton(
-                            onClick = { showKey = !showKey },
-                            modifier = Modifier.testTag("profile_apikey_toggle_visibility"),
+            // Dual-source API Key card: Built-in secret + Manual on-device override
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        apiKey.isNotBlank() -> EmeraldReady.copy(alpha = 0.45f)
+                        hasSecretKeyAvailable -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                        else -> MaterialTheme.colorScheme.outlineVariant
+                    },
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                contentDescription = if (showKey) "Masquer la clé" else "Afficher la clé",
+                                imageVector = Icons.Filled.Key,
+                                contentDescription = null,
+                                tint = when {
+                                    apiKey.isNotBlank() -> EmeraldReady
+                                    hasSecretKeyAvailable -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Clé API",
+                                style = MaterialTheme.typography.titleSmall,
                             )
                         }
+                        StatusPill(
+                            label = when {
+                                apiKey.isNotBlank() -> "Clé manuelle"
+                                hasSecretKeyAvailable -> "Secret intégré${if (maskedSecretKey.isNotBlank()) " · $maskedSecretKey" else ""}"
+                                presetInfo.requiresApiKey -> "Non configurée"
+                                else -> "Optionnelle"
+                            },
+                            dotColor = when {
+                                apiKey.isNotBlank() -> EmeraldReady
+                                hasSecretKeyAvailable -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.outline
+                            },
+                        )
                     }
-                },
-                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                supportingText = {
-                    Text(
-                        "Stockée localement et chiffrée via Android Keystore (non incluse dans l'APK, exclue des sauvegardes cloud)."
+
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = {
+                            Text(
+                                if (hasSecretKeyAvailable) "Clé API manuelle (optionnelle)"
+                                else "Saisir votre clé API"
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                if (hasSecretKeyAvailable) "Vide = utiliser le secret intégré"
+                                else "Collez votre clé API (sk-…)"
+                            )
+                        },
+                        singleLine = true,
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (apiKey.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { apiKey = "" },
+                                        modifier = Modifier.testTag("profile_apikey_clear_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteOutline,
+                                            contentDescription = "Effacer la clé manuelle",
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { showKey = !showKey },
+                                    modifier = Modifier.testTag("profile_apikey_toggle_visibility"),
+                                ) {
+                                    Icon(
+                                        imageVector = if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (showKey) "Masquer la clé" else "Afficher la clé",
+                                    )
+                                }
+                            }
+                        },
+                        visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        supportingText = {
+                            Text(
+                                when {
+                                    apiKey.isNotBlank() && hasSecretKeyAvailable ->
+                                        "Votre clé manuelle remplace temporairement le secret intégré (chiffrée via Android Keystore)."
+                                    hasSecretKeyAvailable ->
+                                        "Le secret intégré est actif automatiquement. Collez une clé ici pour le remplacer manuellement."
+                                    else ->
+                                        "Saisissez votre clé manuellement (chiffrée localement) ou configurez ARENA_API_KEY, GROQ_API_KEY ou OPENROUTER_API_KEY dans les Secrets."
+                                }
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("profile_apikey_input"),
+                        shape = RoundedCornerShape(14.dp),
                     )
-                },
-                modifier = Modifier.fillMaxWidth().testTag("profile_apikey_input"),
-                shape = RoundedCornerShape(14.dp),
-            )
+
+                    if (apiKey.isNotBlank() && hasSecretKeyAvailable) {
+                        TextButton(
+                            onClick = { apiKey = "" },
+                            modifier = Modifier.testTag("use_builtin_secret_button"),
+                        ) {
+                            Text("Revenir au secret intégré")
+                        }
+                    }
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

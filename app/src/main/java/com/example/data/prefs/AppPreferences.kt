@@ -28,10 +28,12 @@ data class AgentSettings(
     val showCursorLabel: Boolean = true,
     val showAnnotations: Boolean = true,
     val requireConfirmationForSensitive: Boolean = true,
-    val maxStepsPerTask: Int = 20,
-    val stepDelayMs: Int = 320,
+    val maxStepsPerTask: Int = 0, // 0 = unlimited autonomous execution
+    val stepDelayMs: Int = 140,
     val includeUiHierarchy: Boolean = true,
     val autoMinimizeOnLaunch: Boolean = true,
+    val memoryEnabled: Boolean = true,
+    val calibrationGridEnabled: Boolean = true,
     // 3-Role Skydive-style harness
     val harnessEnabled: Boolean = true,
     val plannerProfileId: String = "preset-arena",
@@ -58,10 +60,12 @@ class AppPreferences(private val context: Context) {
             showCursorLabel = prefs[KEY_SHOW_CURSOR_LABEL] ?: true,
             showAnnotations = prefs[KEY_SHOW_ANNOTATIONS] ?: true,
             requireConfirmationForSensitive = prefs[KEY_REQUIRE_CONFIRM] ?: true,
-            maxStepsPerTask = (prefs[KEY_MAX_STEPS] ?: 20).coerceIn(5, 50),
-            stepDelayMs = (prefs[KEY_STEP_DELAY_MS] ?: 320).coerceIn(150, 2500),
+            maxStepsPerTask = (prefs[KEY_MAX_STEPS] ?: 0).let { if (it <= 0) 0 else it.coerceIn(5, 500) },
+            stepDelayMs = (prefs[KEY_STEP_DELAY_MS] ?: 140).coerceIn(60, 2500),
             includeUiHierarchy = prefs[KEY_INCLUDE_UI_TREE] ?: true,
             autoMinimizeOnLaunch = prefs[KEY_AUTO_MINIMIZE] ?: true,
+            memoryEnabled = prefs[KEY_MEMORY_ENABLED] ?: true,
+            calibrationGridEnabled = prefs[KEY_CALIBRATION_GRID] ?: true,
             harnessEnabled = prefs[KEY_HARNESS_ENABLED] ?: true,
             plannerProfileId = prefs[KEY_PLANNER_PROFILE_ID]?.takeIf { it.isNotBlank() } ?: "preset-arena",
             plannerModel = prefs[KEY_PLANNER_MODEL].orEmpty(),
@@ -102,11 +106,11 @@ class AppPreferences(private val context: Context) {
     }
 
     suspend fun setMaxSteps(steps: Int) {
-        context.dataStore.edit { it[KEY_MAX_STEPS] = steps.coerceIn(5, 50) }
+        context.dataStore.edit { it[KEY_MAX_STEPS] = if (steps <= 0) 0 else steps.coerceIn(5, 500) }
     }
 
     suspend fun setStepDelayMs(ms: Int) {
-        context.dataStore.edit { it[KEY_STEP_DELAY_MS] = ms.coerceIn(150, 2500) }
+        context.dataStore.edit { it[KEY_STEP_DELAY_MS] = ms.coerceIn(60, 2500) }
     }
 
     suspend fun setIncludeUiHierarchy(enabled: Boolean) {
@@ -115,6 +119,14 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setAutoMinimizeOnLaunch(enabled: Boolean) {
         context.dataStore.edit { it[KEY_AUTO_MINIMIZE] = enabled }
+    }
+
+    suspend fun setMemoryEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_MEMORY_ENABLED] = enabled }
+    }
+
+    suspend fun setCalibrationGridEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_CALIBRATION_GRID] = enabled }
     }
 
     suspend fun setHarnessEnabled(enabled: Boolean) {
@@ -158,6 +170,8 @@ class AppPreferences(private val context: Context) {
         private val KEY_STEP_DELAY_MS = intPreferencesKey("step_delay_ms")
         private val KEY_INCLUDE_UI_TREE = booleanPreferencesKey("include_ui_tree")
         private val KEY_AUTO_MINIMIZE = booleanPreferencesKey("auto_minimize")
+        private val KEY_MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
+        private val KEY_CALIBRATION_GRID = booleanPreferencesKey("calibration_grid")
         private val KEY_HARNESS_ENABLED = booleanPreferencesKey("harness_enabled")
         private val KEY_PLANNER_PROFILE_ID = stringPreferencesKey("planner_profile_id")
         private val KEY_PLANNER_MODEL = stringPreferencesKey("planner_model")

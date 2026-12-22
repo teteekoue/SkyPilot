@@ -16,6 +16,13 @@ data class AgentActionCommand(
     @Json(name = "box") val box: List<Int>? = null,
     @Json(name = "points") val points: List<List<Int>>? = null,
     @Json(name = "strokes") val strokes: List<List<List<Int>>>? = null,
+    @Json(name = "shape") val shape: String? = null,
+    @Json(name = "cx") val cx: Int? = null,
+    @Json(name = "cy") val cy: Int? = null,
+    @Json(name = "radius") val radius: Int? = null,
+    @Json(name = "width") val width: Int? = null,
+    @Json(name = "height") val height: Int? = null,
+    @Json(name = "submit") val submit: Boolean = false,
     @Json(name = "count") val count: Int? = null,
     @Json(name = "duration_ms") val durationMs: Int? = null,
     @Json(name = "interval_ms") val intervalMs: Int? = null,
@@ -28,6 +35,7 @@ data class AgentActionCommand(
     @Json(name = "sub_goal") val subGoal: String? = null,
     @Json(name = "escalate") val escalate: Boolean = false,
     @Json(name = "spoken_reply") val spokenReply: String? = null,
+    @Json(name = "memory_note") val memoryNote: String? = null,
 ) {
     val normalizedAction: String
         get() = action.trim().lowercase()
@@ -81,14 +89,24 @@ data class ScreenSnapshot(
     val elements: List<ScreenElement>,
     val screenshotBase64Jpeg: String? = null,
     val installedApps: List<String> = emptyList(),
+    val screenshotError: String? = null,
+    val hasCalibrationGrid: Boolean = false,
 ) {
     fun toCompactUiSummary(): String {
         val sb = StringBuilder()
+        val aspectRatio = if (heightPx > 0) widthPx.toFloat() / heightPx.toFloat() else 0.45f
         sb.append("Application active: ").append(packageName)
-        sb.append(" | Résolution: ").append(widthPx).append('x').append(heightPx).append('\n')
+        sb.append(" | Écran: ").append(widthPx).append('x').append(heightPx)
+        sb.append(" (ratio L/H = ").append(String.format(java.util.Locale.US, "%.2f", aspectRatio)).append(")\n")
+        if (hasCalibrationGrid) {
+            sb.append("Grille de calibration 0..1000 affichée sur l'image (traits tous les 100, repères 200/400/500/600/800).\n")
+        }
+        if (!screenshotError.isNullOrBlank()) {
+            sb.append("ATTENTION CAPTURE ÉCRAN : ").append(screenshotError).append('\n')
+        }
         if (installedApps.isNotEmpty()) {
             sb.append("Applications installées lançables via open_app: ")
-                .append(installedApps.take(45).joinToString(", "))
+                .append(installedApps.take(60).joinToString(", "))
                 .append('\n')
         }
         if (elements.isEmpty()) {
@@ -96,7 +114,7 @@ data class ScreenSnapshot(
             return sb.toString()
         }
         sb.append("Éléments interactifs (coordonnées normalisées 0..1000):\n")
-        elements.take(55).forEach { el ->
+        elements.take(100).forEach { el ->
             val flags = buildList {
                 if (el.clickable) add("clic")
                 if (el.editable) add("texte")
@@ -113,6 +131,7 @@ data class ScreenSnapshot(
                 .append(" [").append(el.role).append("] ")
                 .append(label)
                 .append(" @(").append(el.centerXNorm).append(',').append(el.centerYNorm).append(')')
+                .append(" box=").append(el.boundsNorm.joinToString(",", "[", "]"))
             if (flags.isNotEmpty()) sb.append(" {").append(flags).append('}')
             sb.append('\n')
         }

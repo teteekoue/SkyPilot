@@ -92,7 +92,8 @@ data class AgentRuntimeState(
     val activeGoal: String = "",
     val activeModelName: String = "",
     val currentStep: Int = 0,
-    val maxSteps: Int = 20,
+    val maxSteps: Int = 0,
+    val memoryCount: Int = 0,
     val phaseLabel: String = "",
     val thinkingElapsedSeconds: Int = 0,
     val lastLatencyMs: Long? = null,
@@ -103,6 +104,14 @@ data class AgentRuntimeState(
     val pendingConfirmation: PendingConfirmation? = null,
     val liveLogs: List<LiveStepLog> = emptyList(),
     val cursorConfig: CursorVisualConfig = CursorVisualConfig(),
+)
+
+data class ResolvedVoiceConfig(
+    val useCloudStt: Boolean,
+    val providerName: String = "",
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val model: String = "",
 )
 
 object AgentRuntimeBridge {
@@ -129,6 +138,8 @@ object AgentRuntimeBridge {
     var onStopTaskFromOverlay: (() -> Unit)? = null
     var onTogglePauseFromOverlay: (() -> Unit)? = null
     var onSpeakFeedback: ((String) -> Unit)? = null
+    var onSetOverlayHiddenForCapture: ((Boolean) -> Unit)? = null
+    var onResolveVoiceConfig: (suspend () -> ResolvedVoiceConfig)? = null
 
     fun attachAccessibilityService(service: SkyPilotAccessibilityService) {
         accessibilityServiceRef = WeakReference(service)
@@ -208,6 +219,10 @@ object AgentRuntimeBridge {
 
     fun setLastLatencyMs(latencyMs: Long?) {
         _state.update { it.copy(lastLatencyMs = latencyMs) }
+    }
+
+    fun setMemoryCount(count: Int) {
+        _state.update { it.copy(memoryCount = count.coerceAtLeast(0)) }
     }
 
     fun updateCursorConfig(config: CursorVisualConfig) {

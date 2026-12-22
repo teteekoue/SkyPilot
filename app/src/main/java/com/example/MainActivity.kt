@@ -101,9 +101,9 @@ private fun SkyPilotRoot(
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
     val runtime by viewModel.runtimeState.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
-    val taskDraft by viewModel.taskDraft.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.bannerMessage.collectAsStateWithLifecycle()
     val modelFeedback by viewModel.modelFeedback.collectAsStateWithLifecycle()
     val rolePickerState by viewModel.rolePickerState.collectAsStateWithLifecycle()
@@ -204,16 +204,15 @@ private fun SkyPilotRoot(
                                 activeProfile = activeProfile,
                                 hasOverlayPermission = permissions.overlayGranted,
                                 hasAccessibilityPermission = permissions.accessibilityEnabled || runtime.isAccessibilityConnected,
-                                taskDraft = taskDraft,
-                                onTaskDraftChange = viewModel::updateTaskDraft,
-                                onLaunchAgent = { viewModel.launchAgent(onMinimizeApp) },
+                                hasMicPermission = permissions.micGranted,
+                                memoryCount = memories.size,
+                                onStartOverlay = { viewModel.startOverlayMenu(onMinimizeApp) },
+                                onStopOverlay = viewModel::stopOverlayMenu,
                                 onStopAgent = viewModel::stopAgent,
                                 onTogglePause = viewModel::togglePauseAgent,
-                                onToggleBubble = viewModel::toggleFloatingBubble,
                                 onDemoCursor = viewModel::runCursorDemo,
                                 onOpenModels = { currentTab = AppTab.MODELS },
                                 onOpenPermissions = { currentTab = AppTab.SETTINGS },
-                                onShowMessage = viewModel::showMessage,
                             )
 
                             AppTab.MODELS -> ModelsScreen(
@@ -222,6 +221,7 @@ private fun SkyPilotRoot(
                                 settings = settings,
                                 hasKeyForProfile = viewModel::hasApiKey,
                                 maskKeyForProfile = viewModel::maskApiKey,
+                                isSecretKeyForProfile = viewModel::isUsingSecretKey,
                                 onAddProfile = {
                                     viewModel.clearModelFeedback()
                                     editingProfile = null
@@ -262,18 +262,28 @@ private fun SkyPilotRoot(
 
                             AppTab.HISTORY -> HistoryScreen(
                                 sessions = sessions,
+                                memories = memories,
                                 activeFilter = historyFilter,
                                 onFilterChange = viewModel::setHistoryFilter,
                                 onOpenSession = { selectedSession = it },
                                 onClearAll = viewModel::clearAllHistory,
+                                onAddMemoryFact = viewModel::addMemoryFact,
+                                onDeleteMemory = viewModel::deleteMemory,
+                                onClearMemories = viewModel::clearAllMemories,
                             )
 
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
+                                memories = memories,
                                 overlayGranted = permissions.overlayGranted,
                                 accessibilityEnabled = permissions.accessibilityEnabled || runtime.isAccessibilityConnected,
+                                accessibilityEnabledInSettings = permissions.accessibilityEnabledInSettings,
+                                batteryUnrestricted = permissions.batteryUnrestricted,
+                                micGranted = permissions.micGranted,
                                 onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,
                                 onOpenOverlaySettings = viewModel::openOverlaySettings,
+                                onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
+                                onPermissionsChanged = viewModel::refreshPermissions,
                                 onThemeModeChange = viewModel::setThemeMode,
                                 onCursorColorChange = viewModel::setCursorColor,
                                 onCursorScaleChange = viewModel::setCursorScale,
@@ -285,6 +295,12 @@ private fun SkyPilotRoot(
                                 onStepDelayChange = viewModel::setStepDelayMs,
                                 onIncludeUiTreeChange = viewModel::setIncludeUiHierarchy,
                                 onAutoMinimizeChange = viewModel::setAutoMinimizeOnLaunch,
+                                onMemoryEnabledChange = viewModel::setMemoryEnabled,
+                                onCalibrationGridChange = viewModel::setCalibrationGridEnabled,
+                                onAddMemoryFact = viewModel::addMemoryFact,
+                                onUpdateMemory = viewModel::updateMemory,
+                                onDeleteMemory = viewModel::deleteMemory,
+                                onClearMemories = viewModel::clearAllMemories,
                                 onNotifyMessage = viewModel::showMessage,
                             )
                         }
@@ -297,7 +313,10 @@ private fun SkyPilotRoot(
     if (showProfileEditor) {
         ProfileEditorSheet(
             editingProfile = editingProfile,
-            initialApiKey = editingProfile?.let { viewModel.getApiKey(it.id) } ?: "",
+            initialApiKey = editingProfile?.let { viewModel.getLocalApiKey(it.id) } ?: "",
+            hasSecretFallback = editingProfile?.let { viewModel.isUsingSecretKey(it.id) } ?: false,
+            hasSecretKeyAvailable = editingProfile?.let { viewModel.hasSecretKey(it.id) } ?: false,
+            maskedSecretKey = editingProfile?.let { viewModel.maskSecretKey(it.id) } ?: "",
             feedback = modelFeedback,
             selectedModelOverride = pickedModelOverride,
             onDismiss = {
@@ -359,9 +378,8 @@ private fun SkyPilotRoot(
             session = session,
             steps = steps,
             onReplay = { prompt ->
-                viewModel.updateTaskDraft(prompt)
                 selectedSession = null
-                currentTab = AppTab.PILOT
+                viewModel.replayTaskFromHistory(prompt, onMinimizeApp)
             },
             onDelete = { id ->
                 viewModel.deleteSession(id)

@@ -19,10 +19,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class AgentLoopEngine(
@@ -151,17 +153,38 @@ class AgentLoopEngine(
                 providerName = if (useHarnessRoles) "Harness 3 rôles" else resolvedPlanner.profile.name,
             )
             val historyLines = mutableListOf<String>()
+            val runMilestones = mutableListOf<String>()
             var executedSteps = 0
+            var totalOkActions = 0
+            var totalFailedActions = 0
+            var recoveryCycles = 0
+            var consecutiveModelFails = 0
+            var lastActionSucceeded = true
+            var lastActionMutatedScreen = false
+            var verifiedAfterLastMutation = true
+            var doneVerificationAttempts = 0
             var skipNextScreenshot = false
             var activeSubGoal = ""
             var forcePlannerNext = true
             var consecutiveFailures = 0
             var escalationReason: String? = null
+            var lastPackageName = ""
+            var lastObservedPackage = ""
+            var lastTapSignature = ""
+            var repeatedTapCount = 0
+            val hasStepLimit = settings.maxStepsPerTask > 0
+            val initialMemoryContext = if (settings.memoryEnabled) {
+                repository.buildMemoryContext(currentGoal = cleanGoal)
+            } else {
+                ""
+            }
+            var cachedMemoryContext = initialMemoryContext
+            var memoryDirty = false
 
             try {
                 delay(if (settings.autoMinimizeOnLaunch) 400L else 100L)
 
-                while (executedSteps < settings.maxStepsPerTask) {
+                while (!hasStepLimit || executedSteps < settings.maxStepsPerTask) {
                     while (paused) {
                         AgentRuntimeBridge.setActiveRole(ActiveAgentRole.IDLE)
                         AgentRuntimeBridge.setStatus(
@@ -204,29 +227,54 @@ class AgentLoopEngine(
                     if (usePlannerThisTurn) escalationReason = null
 
                     val includeApps = shouldIncludeAppsList(stepIndex, cleanGoal, steering)
-                    val isDrawingGoal = isDrawingRequest("$cleanGoal ${steering.orEmpty()} $activeSubGoal")
-                    val minTokens = when {
-                        isDrawingGoal -> 2048
-                        roleTag == "DECISION" -> 1024
-                        else -> 1536
-                    }
-                    val effectiveMaxTokens = maxOf(turnRole.profile.maxTokens, minTokens).coerceAtMost(4096)
+                    val minTokens = if (roleTag == "DECISION") 1536 else 3072
+                    val effectiveMaxTokens = maxOf(turnRole.profile.maxTokens, minTokens).coerceAtMost(16384)
 
+                    val stepLabel = if (hasStepLimit) "$stepIndex/${settings.maxStepsPerTask}" else "$stepIndex"
                     AgentRuntimeBridge.setActiveRole(visualRole, modelName = turnRole.modelName)
                     if (!skipNextScreenshot) {
                         AgentRuntimeBridge.setStatus(
                             AgentRunStatus.THINKING,
-                            thought = "Observation de l'écran (étape $stepIndex/${settings.maxStepsPerTask})…",
+                            thought = "Observation de l'écran (étape $stepLabel)…",
                             phaseLabel = if (roleShortPrefix.isNotEmpty()) "$roleShortPrefix · écran…" else "Observation écran…",
                         )
                     }
 
+                    val captureScreenshotThisTurn = !skipNextScreenshot &&
+                        turnRole.profile.supportsVision &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                     val serviceNow = AgentRuntimeBridge.getAccessibilityService() ?: a11y
                     val snapshot = serviceNow.captureSnapshot(
-                        includeScreenshot = !skipNextScreenshot && turnRole.profile.supportsVision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+                        includeScreenshot = captureScreenshotThisTurn,
                         includeInstalledApps = includeApps,
+                        drawCalibrationGrid = settings.calibrationGridEnabled,
                     )
                     skipNextScreenshot = false
+                    if (captureScreenshotThisTurn && !snapshot.screenshotBase64Jpeg.isNullOrBlank()) {
+                        verifiedAfterLastMutation = true
+                    } else if (!turnRole.profile.supportsVision || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                        // Without vision capability, fall back to UI hierarchy verification on this turn
+                        verifiedAfterLastMutation = true
+                    }
+                    if (snapshot.packageName.isNotBlank() && snapshot.packageName != "inconnu") {
+                        if (lastObservedPackage.isNotBlank() && lastObservedPackage != snapshot.packageName) {
+                            recordMilestone(runMilestones, "Étape $stepIndex: app ${snapshot.packageName}")
+                        }
+                        lastObservedPackage = snapshot.packageName
+                        lastPackageName = snapshot.packageName
+                    }
+                    if (settings.memoryEnabled && memoryDirty) {
+                        cachedMemoryContext = repository.buildMemoryContext(cleanGoal, lastPackageName)
+                        memoryDirty = false
+                    }
+                    val currentRunDigest = buildRunDigest(
+                        executedSteps = executedSteps,
+                        totalOk = totalOkActions,
+                        totalFailed = totalFailedActions,
+                        recoveryCycles = recoveryCycles,
+                        currentPackage = lastPackageName,
+                        milestones = runMilestones,
+                    )
 
                     AgentRuntimeBridge.setStatus(
                         AgentRunStatus.THINKING,
@@ -248,37 +296,62 @@ class AgentLoopEngine(
                     }
 
                     var streamingStarted = false
-                    val commandResult = try {
-                        repository.apiClient.requestNextAction(
-                            baseUrl = turnRole.profile.baseUrl,
-                            apiKey = turnRole.apiKey,
-                            model = turnRole.modelName,
-                            userGoal = cleanGoal,
-                            snapshot = snapshot,
-                            recentHistory = historyLines,
-                            steeringNote = steering,
-                            supportsVision = turnRole.profile.supportsVision,
-                            includeUiHierarchy = settings.includeUiHierarchy,
-                            temperature = if (roleTag == "DECISION") minOf(turnRole.profile.temperature, 0.25f) else turnRole.profile.temperature,
-                            maxTokens = effectiveMaxTokens,
-                            systemPromptAddon = turnRole.profile.systemPromptAddon,
-                            includeInstalledApps = includeApps,
-                            agentRole = roleTag,
-                            activeSubGoal = activeSubGoal.takeIf { it.isNotBlank() },
-                            escalationReason = reasonForTurn,
-                            onStreamingThought = { partialThought ->
-                                if (!streamingStarted) {
-                                    streamingStarted = true
-                                    tickerJob.cancel()
-                                }
-                                AgentRuntimeBridge.updateStreamingThought(partialThought, displayModel)
-                            },
-                            onLatencyMeasured = { latencyMs ->
-                                AgentRuntimeBridge.setLastLatencyMs(latencyMs)
-                            },
-                        )
-                    } finally {
-                        tickerJob.cancel()
+                    var transientAttempt = 0
+                    val maxTransientRetries = 4
+                    var commandResult: Result<AgentActionCommand>
+                    while (true) {
+                        commandResult = try {
+                            repository.apiClient.requestNextAction(
+                                baseUrl = turnRole.profile.baseUrl,
+                                apiKey = turnRole.apiKey,
+                                model = turnRole.modelName,
+                                userGoal = cleanGoal,
+                                snapshot = snapshot,
+                                recentHistory = historyLines,
+                                steeringNote = steering,
+                                supportsVision = turnRole.profile.supportsVision,
+                                includeUiHierarchy = settings.includeUiHierarchy,
+                                temperature = if (roleTag == "DECISION") minOf(turnRole.profile.temperature, 0.25f) else turnRole.profile.temperature,
+                                maxTokens = effectiveMaxTokens,
+                                systemPromptAddon = turnRole.profile.systemPromptAddon,
+                                includeInstalledApps = includeApps,
+                                agentRole = roleTag,
+                                activeSubGoal = activeSubGoal.takeIf { it.isNotBlank() },
+                                escalationReason = reasonForTurn,
+                                memoryContext = cachedMemoryContext.takeIf { settings.memoryEnabled && it.isNotBlank() },
+                                runDigest = currentRunDigest.takeIf { historyLines.size > 16 || runMilestones.isNotEmpty() },
+                                onStreamingThought = { partialThought ->
+                                    if (!streamingStarted) {
+                                        streamingStarted = true
+                                        tickerJob.cancel()
+                                    }
+                                    AgentRuntimeBridge.updateStreamingThought(partialThought, displayModel)
+                                },
+                                onLatencyMeasured = { latencyMs ->
+                                    AgentRuntimeBridge.setLastLatencyMs(latencyMs)
+                                },
+                            )
+                        } finally {
+                            tickerJob.cancel()
+                        }
+                        if (commandResult.isSuccess) break
+                        val err = commandResult.exceptionOrNull()
+                        val msg = err?.message.orEmpty()
+                        if (transientAttempt < maxTransientRetries && isTransientApiError(msg)) {
+                            transientAttempt += 1
+                            val backoffMs = listOf(1200L, 2500L, 4500L, 7000L)[(transientAttempt - 1).coerceIn(0, 3)]
+                            AgentRuntimeBridge.setStatus(
+                                AgentRunStatus.THINKING,
+                                thought = "Réponse temporairement indisponible, nouvelle tentative ($transientAttempt/$maxTransientRetries)…",
+                                phaseLabel = "Reprise $transientAttempt/$maxTransientRetries",
+                            )
+                            AgentRuntimeBridge.appendLog(
+                                LiveStepLog(stepIndex, "Retry réseau/JSON ($transientAttempt/$maxTransientRetries) : ${msg.take(90)}", "wait", "Nouvelle tentative", "-", false)
+                            )
+                            awaitStepDelayOrSteering(backoffMs)
+                            continue
+                        }
+                        break
                     }
 
                     val command = commandResult.getOrElse { error ->
@@ -292,7 +365,15 @@ class AgentLoopEngine(
                         )
                         AgentRuntimeBridge.emitCursorCommand(CursorCommand.HideCursor)
                         repository.finishSession(sessionId, "ERROR", executedSteps, msg)
+                        if (settings.memoryEnabled) {
+                            repository.recordEpisodeMemory(cleanGoal, "ERROR", executedSteps, msg, lastPackageName)
+                        }
                         return@launch
+                    }
+
+                    if (settings.memoryEnabled && !command.memoryNote.isNullOrBlank()) {
+                        repository.saveFactMemory(command.memoryNote, lastPackageName)
+                        memoryDirty = true
                     }
 
                     if (!command.subGoal.isNullOrBlank()) {
@@ -319,6 +400,7 @@ class AgentLoopEngine(
                     executedSteps = stepIndex
                     val label = command.label?.takeIf { it.isNotBlank() } ?: when (command.normalizedAction) {
                         "open_app" -> "Ouvrir ${command.text.orEmpty()}"
+                        "draw_shape", "shape" -> "Forme : ${command.shape.orEmpty().ifBlank { "dessin" }}"
                         "draw_path", "draw", "draw_strokes", "stroke" -> "Dessin (${command.effectiveStrokes().size} trait(s))"
                         "rapid_tap", "burst_tap", "multi_tap", "cps_tap", "spam_tap" -> "Rafale clics"
                         else -> command.normalizedAction
@@ -359,6 +441,26 @@ class AgentLoopEngine(
 
                     when (command.normalizedAction) {
                         "done" -> {
+                            val needsVerification = (!lastActionSucceeded || (lastActionMutatedScreen && !verifiedAfterLastMutation)) &&
+                                doneVerificationAttempts < 2
+                            if (needsVerification) {
+                                doneVerificationAttempts += 1
+                                val reason = if (!lastActionSucceeded) {
+                                    "VÉRIFICATION OBLIGATOIRE : La dernière action a échoué. N'arrête pas la tâche : inspecte l'écran réel, corrige/répare ce qui manque et poursuis jusqu'à réussite complète."
+                                } else {
+                                    "VÉRIFICATION FINALE OBLIGATOIRE : Observe attentivement la capture actuelle pour confirmer que l'intégralité de la demande utilisateur est accomplie et intacte. Si un défaut est visible, répare-le avant de renvoyer done."
+                                }
+                                escalationReason = reason
+                                forcePlannerNext = true
+                                skipNextScreenshot = false
+                                lastActionSucceeded = true
+                                historyLines.add("VÉRIFICATION ($stepIndex) : $reason")
+                                AgentRuntimeBridge.appendLog(
+                                    LiveStepLog(stepIndex, "Vérification visuelle avant de terminer.", "verify", "Vérification finale", "-", true)
+                                )
+                                awaitStepDelayOrSteering(120L)
+                                continue
+                            }
                             AgentRuntimeBridge.emitCursorCommand(CursorCommand.ClearAnnotation)
                             AgentRuntimeBridge.emitCursorCommand(CursorCommand.HideCursor)
                             val summary = command.thought.ifBlank { "Tâche terminée." }
@@ -387,9 +489,49 @@ class AgentLoopEngine(
                                 AgentRuntimeBridge.onSpeakFeedback?.invoke("Tâche terminée.")
                             }
                             repository.finishSession(sessionId, "DONE", executedSteps, summary)
+                            if (settings.memoryEnabled) {
+                                repository.recordEpisodeMemory(cleanGoal, "DONE", executedSteps, summary, lastPackageName)
+                            }
                             return@launch
                         }
                         "fail" -> {
+                            val rawReason = command.thought.ifBlank { "Blocage signalé." }
+                            if (useHarnessRoles && roleTag == "DECISION") {
+                                recoveryCycles += 1
+                                escalationReason = "Le décideur signale un blocage (« $rawReason »). N'abandonne pas : diagnostique l'écran, annule ou répare l'état si nécessaire et adopte une autre stratégie."
+                                forcePlannerNext = true
+                                skipNextScreenshot = false
+                                historyLines.add("RÉPARATION (escalade décideur) : $rawReason")
+                                recordMilestone(runMilestones, "Étape $stepIndex: escalade blocage décideur")
+                                AgentRuntimeBridge.appendLog(
+                                    LiveStepLog(stepIndex, escalationReason.orEmpty(), "escalate", "Reprise → Plan", "-", false)
+                                )
+                                awaitStepDelayOrSteering(120L)
+                                continue
+                            }
+                            consecutiveModelFails += 1
+                            if (consecutiveModelFails <= MAX_MODEL_FAIL_RECOVERIES) {
+                                recoveryCycles += 1
+                                val repairPrompt = "RÉPARATION REQUISE ($consecutiveModelFails/$MAX_MODEL_FAIL_RECOVERIES) : " +
+                                    "Tu as tenté d'abandonner (« $rawReason ») alors que l'objectif n'est pas terminé. " +
+                                    "N'arrête pas : observe attentivement l'écran actuel, annule ou reviens en arrière si une action a dégradé l'état, " +
+                                    "et essaie une autre stratégie concrète."
+                                escalationReason = repairPrompt
+                                forcePlannerNext = true
+                                skipNextScreenshot = false
+                                historyLines.add("RÉPARATION ($consecutiveModelFails/$MAX_MODEL_FAIL_RECOVERIES) : $rawReason")
+                                recordMilestone(runMilestones, "Étape $stepIndex: récupération #$recoveryCycles")
+                                AgentRuntimeBridge.setStatus(
+                                    AgentRunStatus.THINKING,
+                                    thought = "Auto-réparation ($consecutiveModelFails/$MAX_MODEL_FAIL_RECOVERIES)…",
+                                    phaseLabel = "Réparation…",
+                                )
+                                AgentRuntimeBridge.appendLog(
+                                    LiveStepLog(stepIndex, repairPrompt, "recover", "Auto-réparation", "-", false)
+                                )
+                                awaitStepDelayOrSteering(180L)
+                                continue
+                            }
                             AgentRuntimeBridge.emitCursorCommand(CursorCommand.HideCursor)
                             val msg = command.thought.ifBlank { "L'agent n'a pas pu accomplir la tâche." }
                             AgentRuntimeBridge.appendLog(
@@ -403,6 +545,9 @@ class AgentLoopEngine(
                                 error = msg,
                             )
                             repository.finishSession(sessionId, "ERROR", executedSteps, msg)
+                            if (settings.memoryEnabled) {
+                                repository.recordEpisodeMemory(cleanGoal, "ERROR", executedSteps, msg, lastPackageName)
+                            }
                             return@launch
                         }
                     }
@@ -415,27 +560,43 @@ class AgentLoopEngine(
                         phaseLabel = label,
                     )
 
-                    val batch = command.actions?.takeIf { it.isNotEmpty() }?.take(8)
+                    val batch = command.actions?.takeIf { it.isNotEmpty() }
                     if (batch != null) {
                         var batchTerminated = false
                         var batchOk = true
+                        var batchMutated = false
                         for ((idx, subCmd) in batch.withIndex()) {
                             val subLabel = subCmd.label?.takeIf { it.isNotBlank() } ?: subCmd.normalizedAction
                             if (subCmd.normalizedAction == "done") {
+                                if (batchMutated || !batchOk || !lastActionSucceeded || (lastActionMutatedScreen && !verifiedAfterLastMutation)) {
+                                    // Never stop blindly right after mutating actions in the same batch: verify visually next turn.
+                                    skipNextScreenshot = false
+                                    forcePlannerNext = true
+                                    escalationReason = "VÉRIFICATION FINALE OBLIGATOIRE : Le lot d'actions vient de s'exécuter. Inspecte la capture actuelle avant de confirmer done ; répare tout défaut éventuel."
+                                    historyLines.add("VÉRIFICATION ($stepIndex) : contrôle visuel requis après lot.")
+                                    break
+                                }
                                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.ClearAnnotation)
                                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.HideCursor)
                                 val summary = subCmd.thought.ifBlank { command.thought }.ifBlank { "Tâche terminée." }
                                 AgentRuntimeBridge.setActiveRole(ActiveAgentRole.IDLE, subGoal = "")
                                 AgentRuntimeBridge.setStatus(AgentRunStatus.DONE, thought = summary, actionLabel = "Terminé", phaseLabel = "Terminé ✓")
                                 repository.finishSession(sessionId, "DONE", executedSteps, summary)
+                                if (settings.memoryEnabled) {
+                                    repository.recordEpisodeMemory(cleanGoal, "DONE", executedSteps, summary, lastPackageName)
+                                }
                                 return@launch
                             }
                             if (subCmd.normalizedAction == "fail") {
-                                val msg = subCmd.thought.ifBlank { command.thought }.ifBlank { "Impossible de poursuivre." }
-                                AgentRuntimeBridge.setActiveRole(ActiveAgentRole.IDLE, subGoal = "")
-                                AgentRuntimeBridge.setStatus(AgentRunStatus.ERROR, thought = msg, phaseLabel = "Impossible", error = msg)
-                                repository.finishSession(sessionId, "ERROR", executedSteps, msg)
-                                return@launch
+                                val rawSubReason = subCmd.thought.ifBlank { command.thought }.ifBlank { "Blocage dans le lot." }
+                                recoveryCycles += 1
+                                forcePlannerNext = true
+                                skipNextScreenshot = false
+                                escalationReason = "RÉPARATION REQUISE : La sous-action a signalé un échec (« $rawSubReason »). Observe l'écran, corrige ou annule si nécessaire, puis poursuis avec une autre stratégie."
+                                historyLines.add("RÉPARATION (lot $stepIndex) : $rawSubReason")
+                                recordMilestone(runMilestones, "Étape $stepIndex: reprise après blocage dans un lot")
+                                batchOk = false
+                                break
                             }
                             if (settings.requireConfirmationForSensitive && subCmd.requiresConfirmation) {
                                 val approved = AgentRuntimeBridge.requestUserConfirmation(
@@ -455,7 +616,19 @@ class AgentLoopEngine(
                                 screenW = snapshot.widthPx,
                                 screenH = snapshot.heightPx,
                             )
-                            if (!ok) batchOk = false
+                            if (ok) {
+                                totalOkActions += 1
+                                consecutiveModelFails = 0
+                                if (isMutatingAction(subCmd.normalizedAction)) {
+                                    batchMutated = true
+                                    lastActionMutatedScreen = true
+                                    verifiedAfterLastMutation = false
+                                    doneVerificationAttempts = 0
+                                }
+                            } else {
+                                totalFailedActions += 1
+                                batchOk = false
+                            }
                             historyLines.add("Lot $stepIndex.${idx + 1}: ${subCmd.normalizedAction} ($subLabel) -> ${if (ok) "ok" else "échec"}")
                             AgentRuntimeBridge.appendLog(
                                 LiveStepLog(stepIndex, subCmd.thought.ifBlank { command.thought }, subCmd.normalizedAction, subLabel, coordsText, ok)
@@ -483,6 +656,7 @@ class AgentLoopEngine(
                                 break
                             }
                         }
+                        lastActionSucceeded = batchOk
                         consecutiveFailures = if (batchOk) 0 else consecutiveFailures + 1
                         if (consecutiveFailures >= 2) escalationReason = "2 échecs d'exécution consécutifs."
                         if (!batchTerminated) {
@@ -494,8 +668,45 @@ class AgentLoopEngine(
                             screenW = snapshot.widthPx,
                             screenH = snapshot.heightPx,
                         )
+                        lastActionSucceeded = ok
+                        if (ok) {
+                            totalOkActions += 1
+                            consecutiveModelFails = 0
+                            if (isMutatingAction(command.normalizedAction)) {
+                                lastActionMutatedScreen = true
+                                verifiedAfterLastMutation = false
+                                doneVerificationAttempts = 0
+                            }
+                        } else {
+                            totalFailedActions += 1
+                        }
                         consecutiveFailures = if (ok) 0 else consecutiveFailures + 1
-                        if (consecutiveFailures >= 2) escalationReason = "2 échecs consécutifs sur « $label »."
+                        if (consecutiveFailures >= 2) {
+                            escalationReason = "2 échecs consécutifs sur « $label ». Change de stratégie ou répare l'état actuel."
+                            recordMilestone(runMilestones, "Étape $stepIndex: 2 échecs sur $label")
+                        }
+
+                        // Anti-loop guard: if the exact same tap repeats 3x on the same screen, replan cleanly
+                        if (command.normalizedAction == "tap") {
+                            val sig = "$lastPackageName:${((command.x ?: 0) / 25)}:${((command.y ?: 0) / 25)}"
+                            if (sig == lastTapSignature) {
+                                repeatedTapCount += 1
+                            } else {
+                                lastTapSignature = sig
+                                repeatedTapCount = 1
+                            }
+                            if (repeatedTapCount >= 3) {
+                                repeatedTapCount = 0
+                                forcePlannerNext = true
+                                escalationReason = "3 clics identiques sans changement sur « $label ». Essaie une autre zone ou une autre stratégie."
+                                historyLines.add("ALERTE BOUCLE : $escalationReason")
+                                recordMilestone(runMilestones, "Étape $stepIndex: boucle détectée sur $label")
+                            }
+                        } else {
+                            repeatedTapCount = 0
+                            lastTapSignature = ""
+                        }
+
                         skipNextScreenshot = command.skipScreenshot
                         historyLines.add("Étape $stepIndex ($roleTag): ${command.normalizedAction} ($label) -> ${if (ok) "ok" else "échec"} ($coordsText)")
                         AgentRuntimeBridge.appendLog(
@@ -518,11 +729,15 @@ class AgentLoopEngine(
                             )
                         )
                         val postDelay = when (command.normalizedAction) {
-                            "rapid_tap", "burst_tap", "multi_tap", "cps_tap", "spam_tap" -> 60L
-                            "draw_path", "draw", "draw_strokes", "stroke" -> 120L
+                            "rapid_tap", "burst_tap", "multi_tap", "cps_tap", "spam_tap" -> 40L
+                            "draw_shape", "shape", "draw_path", "draw", "draw_strokes", "stroke" -> 55L
                             else -> settings.stepDelayMs.toLong()
                         }
                         awaitStepDelayOrSteering(postDelay)
+                    }
+                    if (executedSteps > 0 && executedSteps % 10 == 0) {
+                        val sub = activeSubGoal.takeIf { it.isNotBlank() }?.let { " | sous-objectif: ${it.take(45)}" }.orEmpty()
+                        recordMilestone(runMilestones, "JALON $executedSteps étapes ($totalOkActions ok, $totalFailedActions échecs)$sub")
                     }
                 }
 
@@ -531,18 +746,34 @@ class AgentLoopEngine(
                 AgentRuntimeBridge.setActiveRole(ActiveAgentRole.IDLE, subGoal = "")
                 AgentRuntimeBridge.setStatus(AgentRunStatus.STOPPED, thought = limitMsg, phaseLabel = "Limite atteinte")
                 repository.finishSession(sessionId, "STOPPED", executedSteps, limitMsg)
+                if (settings.memoryEnabled) {
+                    val lastProgress = historyLines.lastOrNull().orEmpty()
+                    repository.recordEpisodeMemory(cleanGoal, "STOPPED", executedSteps, "$limitMsg $lastProgress", lastPackageName)
+                }
             } catch (_: CancellationException) {
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.ClearAnnotation)
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.HideCursor)
                 AgentRuntimeBridge.setActiveRole(ActiveAgentRole.IDLE, subGoal = "")
                 AgentRuntimeBridge.setStatus(AgentRunStatus.STOPPED, thought = "Agent arrêté par l'utilisateur.", phaseLabel = "Arrêté")
                 repository.finishSession(sessionId, "STOPPED", executedSteps, "Arrêt d'urgence")
+                if (settings.memoryEnabled) {
+                    val lastProgress = historyLines.lastOrNull() ?: "Arrêt d'urgence"
+                    repository.recordEpisodeMemory(cleanGoal, "STOPPED", executedSteps, "Arrêté par l'utilisateur. Dernière étape : $lastProgress", lastPackageName)
+                }
             } catch (t: Throwable) {
                 val msg = t.message ?: "Erreur inattendue."
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.HideCursor)
                 AgentRuntimeBridge.setActiveRole(ActiveAgentRole.IDLE, subGoal = "")
                 AgentRuntimeBridge.setStatus(AgentRunStatus.ERROR, thought = msg, phaseLabel = "Erreur", error = msg)
                 repository.finishSession(sessionId, "ERROR", executedSteps, msg)
+                if (settings.memoryEnabled) {
+                    repository.recordEpisodeMemory(cleanGoal, "ERROR", executedSteps, msg, lastPackageName)
+                }
+            } finally {
+                // Guarantee overlay visibility is always restored even if cancelled mid-capture
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    AgentRuntimeBridge.onSetOverlayHiddenForCapture?.invoke(false)
+                }
             }
         }
         return null
@@ -558,17 +789,68 @@ class AgentLoopEngine(
             combined.contains("application")
     }
 
-    private fun isDrawingRequest(text: String): Boolean {
-        val lower = text.lowercase()
-        return lower.contains("dessin") ||
-            lower.contains("draw") ||
-            lower.contains("kleki") ||
-            lower.contains("kekki") ||
-            lower.contains("croquis") ||
-            lower.contains("paint") ||
-            lower.contains("signature") ||
-            lower.contains("trace") ||
-            lower.contains("toile")
+    private fun isMutatingAction(normalizedAction: String): Boolean =
+        when (normalizedAction) {
+            "wait", "done", "fail", "annotate", "clear_annotations" -> false
+            else -> true
+        }
+
+    private fun isTransientApiError(message: String): Boolean {
+        if (message.isBlank()) return true
+        val lower = message.lowercase()
+        // Never retry auth / config errors
+        if (lower.contains("401") || lower.contains("403") || lower.contains("non autoris") || lower.contains("invalide (url")) {
+            return false
+        }
+        return lower.contains("429") ||
+            lower.contains("500") ||
+            lower.contains("502") ||
+            lower.contains("503") ||
+            lower.contains("504") ||
+            lower.contains("timeout") ||
+            lower.contains("timed out") ||
+            lower.contains("unable to resolve host") ||
+            lower.contains("connection reset") ||
+            lower.contains("failed to connect") ||
+            lower.contains("socket") ||
+            lower.contains("eof") ||
+            lower.contains("format json") ||
+            lower.contains("réponse vide") ||
+            lower.contains("tronquée")
+    }
+
+    private fun recordMilestone(target: MutableList<String>, entry: String) {
+        if (entry.isBlank()) return
+        target.add(entry.take(140))
+        while (target.size > 12) {
+            target.removeAt(0)
+        }
+    }
+
+    private fun buildRunDigest(
+        executedSteps: Int,
+        totalOk: Int,
+        totalFailed: Int,
+        recoveryCycles: Int,
+        currentPackage: String,
+        milestones: List<String>,
+    ): String {
+        if (executedSteps <= 0 && milestones.isEmpty()) return ""
+        return buildString {
+            append("Étapes: $executedSteps | Actions OK: $totalOk | Échecs: $totalFailed | Récupérations: $recoveryCycles")
+            if (currentPackage.isNotBlank() && currentPackage != "inconnu") {
+                append(" | App actuelle: $currentPackage")
+            }
+            if (milestones.isNotEmpty()) {
+                appendLine()
+                append("Jalons récents: ")
+                append(milestones.takeLast(5).joinToString(" ; "))
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_MODEL_FAIL_RECOVERIES = 4
     }
 
     /**
@@ -611,7 +893,7 @@ class AgentLoopEngine(
                     CursorCommand.MoveAndTap(screenW * 0.5f, screenH * 0.45f, "Ouvrir $appName")
                 )
                 val ok = service.launchAppByName(appName)
-                awaitStepDelayOrSteering(480L)
+                awaitStepDelayOrSteering(320L)
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.HideCursor)
                 ok to if (ok) "APP:$appName" else "INTROUVABLE"
             }
@@ -640,7 +922,6 @@ class AgentLoopEngine(
                     (done > 0) to "$done clics"
                 } else {
                     AgentRuntimeBridge.emitCursorCommand(CursorCommand.MoveAndTap(xPx, yPx, label))
-                    delay(40L)
                     service.performTap(xPx, yPx) to "$xNorm, $yNorm"
                 }
             }
@@ -674,13 +955,41 @@ class AgentLoopEngine(
             }
             "double_tap" -> {
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.MoveAndTap(xPx, yPx, label, doubleTap = true))
-                delay(45L)
                 service.performDoubleTap(xPx, yPx) to "$xNorm, $yNorm"
             }
             "long_press" -> {
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.LongPress(xPx, yPx, label))
-                delay(55L)
                 service.performLongPress(xPx, yPx) to "$xNorm, $yNorm"
+            }
+            "draw_shape", "shape" -> {
+                val shapeName = command.shape.orEmpty().ifBlank { "circle" }
+                val strokesPx = ShapeGeometry.generateShapeStrokesPx(
+                    shapeName = shapeName,
+                    screenW = screenW,
+                    screenH = screenH,
+                    cxNorm = command.cx ?: command.x,
+                    cyNorm = command.cy ?: command.y,
+                    widthNorm = command.width,
+                    heightNorm = command.height,
+                    radiusNorm = command.radius,
+                    boxNorm = command.box,
+                    startXNorm = command.x,
+                    startYNorm = command.y,
+                    endXNorm = command.endX,
+                    endYNorm = command.endY,
+                )
+                if (strokesPx.isEmpty()) {
+                    false to "forme:$shapeName"
+                } else {
+                    val drawn = service.performDrawStrokes(
+                        strokesPx = strokesPx,
+                        perStrokeDurationMs = command.durationMs?.toLong()?.takeIf { it >= 180L },
+                        onStrokeStart = { strokePts ->
+                            AgentRuntimeBridge.emitCursorCommand(CursorCommand.DrawPath(strokePts, label))
+                        },
+                    )
+                    (drawn > 0) to "$shapeName ($drawn/${strokesPx.size})"
+                }
             }
             "draw_path", "draw", "draw_strokes", "stroke" -> {
                 val strokesNorm = command.effectiveStrokes()
@@ -690,10 +999,9 @@ class AgentLoopEngine(
                     val strokesPx = strokesNorm.map { stroke ->
                         stroke.map { (px, py) -> (px / 1000f) * screenW to (py / 1000f) * screenH }
                     }
-                    val perStrokeMs = (command.durationMs?.toLong() ?: 460L).coerceIn(160L, 2800L)
                     val drawn = service.performDrawStrokes(
                         strokesPx = strokesPx,
-                        perStrokeDurationMs = perStrokeMs,
+                        perStrokeDurationMs = command.durationMs?.toLong()?.takeIf { it >= 180L },
                         onStrokeStart = { strokePts ->
                             AgentRuntimeBridge.emitCursorCommand(CursorCommand.DrawPath(strokePts, label))
                         },
@@ -707,13 +1015,12 @@ class AgentLoopEngine(
                 val exPx = (exNorm / 1000f) * screenW
                 val eyPx = (eyNorm / 1000f) * screenH
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.Swipe(xPx, yPx, exPx, eyPx, label))
-                delay(45L)
-                service.performSwipe(xPx, yPx, exPx, eyPx, durationMs = command.durationMs?.toLong() ?: 260L) to "$xNorm,$yNorm → $exNorm,$eyNorm"
+                service.performSwipe(xPx, yPx, exPx, eyPx, durationMs = command.durationMs?.toLong() ?: 220L) to "$xNorm,$yNorm → $exNorm,$eyNorm"
             }
             "type" -> {
                 val payload = command.text.orEmpty()
                 AgentRuntimeBridge.emitCursorCommand(CursorCommand.SetStatusLabel("Saisie : ${payload.take(18)}"))
-                service.performTypeText(payload) to "texte"
+                service.performTypeText(payload, submit = command.submit) to if (command.submit) "texte+↵" else "texte"
             }
             "annotate" -> {
                 val box = command.box

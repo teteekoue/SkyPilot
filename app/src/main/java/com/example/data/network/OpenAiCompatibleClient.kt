@@ -1,5 +1,6 @@
 package com.example.data.network
 
+import com.example.agent.ShapeGeometry
 import com.example.data.model.AgentActionCommand
 import com.example.data.model.ScreenSnapshot
 import com.squareup.moshi.Moshi
@@ -138,6 +139,14 @@ class OpenAiCompatibleClient(
         if (!audioFile.exists() || audioFile.length() == 0L) {
             return@withContext Result.failure(IllegalArgumentException("Fichier audio vide."))
         }
+        val mimeType = when (audioFile.extension.lowercase()) {
+            "wav" -> "audio/wav"
+            "mp3" -> "audio/mpeg"
+            "ogg", "opus" -> "audio/ogg"
+            "webm" -> "audio/webm"
+            "flac" -> "audio/flac"
+            else -> "audio/mp4"
+        }
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("model", model.trim())
@@ -146,7 +155,7 @@ class OpenAiCompatibleClient(
             .addFormDataPart(
                 "file",
                 audioFile.name,
-                audioFile.asRequestBody("audio/mp4".toMediaType()),
+                audioFile.asRequestBody(mimeType.toMediaType()),
             )
             .build()
 
@@ -187,6 +196,8 @@ class OpenAiCompatibleClient(
         agentRole: String = "SINGLE",
         activeSubGoal: String? = null,
         escalationReason: String? = null,
+        memoryContext: String? = null,
+        runDigest: String? = null,
         onStreamingThought: ((String) -> Unit)? = null,
         onLatencyMeasured: ((Long) -> Unit)? = null,
     ): Result<AgentActionCommand> = withContext(Dispatchers.IO) {
@@ -213,13 +224,15 @@ class OpenAiCompatibleClient(
                 agentRole = agentRole,
                 activeSubGoal = activeSubGoal,
                 escalationReason = escalationReason,
+                memoryContext = memoryContext,
+                runDigest = runDigest,
             )
             var currentMessages = baseMessages
             var useMaxCompletionTokens = false
             var includeTemperature = true
             var useStreaming = true
             var useJsonResponseFormat = true
-            var effectiveMaxTokens = maxTokens.coerceIn(512, 4096)
+            var effectiveMaxTokens = maxTokens.coerceIn(512, 16384)
             var didEmptyOrInvalidRetry = false
             var lastError: Throwable? = null
 
@@ -280,7 +293,9 @@ class OpenAiCompatibleClient(
 
                 when (outcome) {
                     is StreamOutcome.Payload -> {
-                        val commandResult = runCatching { resolveCommandFromPayload(outcome.data) }
+                        val commandResult = runCatching {
+                            resolveCommandFromPayload(outcome.data, snapshot.widthPx, snapshot.heightPx)
+                        }
                         if (commandResult.isSuccess) {
                             val elapsed = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                             onLatencyMeasured?.invoke(elapsed)
@@ -291,7 +306,7 @@ class OpenAiCompatibleClient(
                         if (!didEmptyOrInvalidRetry) {
                             didEmptyOrInvalidRetry = true
                             useStreaming = false
-                            effectiveMaxTokens = maxOf(effectiveMaxTokens, 2048).coerceAtMost(4096)
+                            effectiveMaxTokens = maxOf(effectiveMaxTokens, 2048).coerceAtMost(16384)
                             currentMessages = JSONArray(baseMessages.toString()).apply {
                                 put(
                                     JSONObject()
@@ -300,8 +315,7 @@ class OpenAiCompatibleClient(
                                             "content",
                                             "IMPORTANT : Ta réponse précédente était vide ou invalide. " +
                                                 "N'émets AUCUN appel d'outil externe. Réponds UNIQUEMENT par un seul objet JSON valide et compact " +
-                                                "commençant par {\"thought\":\"...\",\"action\":\"...\"}. " +
-                                                "Pour dessiner, utilise action=\"draw_path\" avec strokes=[[[x,y],...]] (8 à 20 points max par trait).",
+                                                "commençant par {\"thought\":\"...\",\"action\":\"...\"} selon le schéma fourni.",
                                         ),
                                 )
                             }
@@ -575,9 +589,13 @@ class OpenAiCompatibleClient(
         return ParsedStreamPayload(content, toolCalls, finishReason, refusal, reasoning)
     }
 
-    private fun resolveCommandFromPayload(payload: ParsedStreamPayload): AgentActionCommand {
+    private fun resolveCommandFromPayload(
+        payload: ParsedStreamPayload,
+        screenW: Int = 1080,
+        screenH: Int = 2400,
+    ): AgentActionCommand {
         if (payload.content.isNotBlank()) {
-            val fromText = runCatching { parseActionFromContent(payload.content) }
+            val fromText = runCatching { parseActionFromContent(payload.content, screenW, screenH) }
             if (fromText.isSuccess) return fromText.getOrThrow()
             // If text wasn't valid JSON but tool_calls are present, fall back to tool_calls!
             if (payload.toolCalls.isEmpty()) {
@@ -587,14 +605,14 @@ class OpenAiCompatibleClient(
 
         if (payload.toolCalls.isNotEmpty()) {
             val commands = payload.toolCalls.mapNotNull { (name, args) ->
-                parseToolCallToCommand(name, args)
+                parseToolCallToCommand(name, args, screenW, screenH)
             }
             if (commands.size == 1) return commands.first()
             if (commands.size > 1) {
                 return AgentActionCommand(
                     thought = "Exécution de ${commands.size} actions",
                     action = "batch",
-                    actions = commands.take(8),
+                    actions = commands,
                 )
             }
         }
@@ -609,17 +627,23 @@ class OpenAiCompatibleClient(
         throw IllegalStateException("Format JSON non reconnu ($reasonDetail).")
     }
 
-    private fun parseToolCallToCommand(rawName: String, rawArgs: String): AgentActionCommand? {
+    private fun parseToolCallToCommand(
+        rawName: String,
+        rawArgs: String,
+        screenW: Int,
+        screenH: Int,
+    ): AgentActionCommand? {
         val mappedAction = mapToolNameToAction(rawName)
         val obj = runCatching { JSONObject(sanitizeJson(rawArgs).ifBlank { "{}" }) }.getOrNull() ?: return null
         if (!obj.has("action") || obj.optString("action").isBlank()) {
             obj.put("action", mappedAction)
         }
-        return runCatching { parseActionObjectTolerantly(obj) }.getOrNull()
+        return runCatching { parseActionObjectTolerantly(obj, screenW, screenH) }.getOrNull()
     }
 
     private fun mapToolNameToAction(rawName: String): String =
         when (rawName.trim().lowercase()) {
+            "draw_shape", "shape", "draw_circle", "draw_rect", "draw_square", "draw_star", "draw_heart", "draw_house", "draw_triangle", "draw_line" -> "draw_shape"
             "draw", "draw_path", "draw_stroke", "draw_strokes", "sketch", "freehand", "stroke", "paint" -> "draw_path"
             "click", "tap", "left_click", "mouse_click", "press", "touch" -> "tap"
             "double_click", "double_tap" -> "double_tap"
@@ -666,41 +690,55 @@ class OpenAiCompatibleClient(
         agentRole: String = "SINGLE",
         activeSubGoal: String? = null,
         escalationReason: String? = null,
+        memoryContext: String? = null,
+        runDigest: String? = null,
     ): JSONArray {
         val normalizedRole = agentRole.trim().uppercase()
+        val aspectRatio = if (snapshot.heightPx > 0) snapshot.widthPx.toFloat() / snapshot.heightPx.toFloat() else 0.45f
+        val exampleSquareH = (400f * aspectRatio).toInt().coerceIn(50, 900)
         val systemPrompt = buildString {
             when (normalizedRole) {
                 "PLANNER" -> {
-                    appendLine("Tu es le PLANIFICATEUR STRATÉGIQUE de SkyPilot (architecture 3 modèles style Skydive).")
-                    appendLine("Ton rôle : comprendre la tâche globale, l'écran actuel, définir un sous-objectif tactique clair \"sub_goal\" pour le modèle de décision ultra-rapide, et fournir la première action concrète.")
-                    appendLine("Tu peux ajouter \"spoken_reply\" (phrase très courte en français, max 12 mots) pour informer l'utilisateur à l'oral.")
+                    appendLine("Tu es le PLANIFICATEUR STRATÉGIQUE de SkyPilot, un agent autonome polyvalent capable de mener à bien des tâches complexes et de longue durée sur Android (sans aucune limite de tours).")
+                    appendLine("Ton rôle : analyser l'objectif complet et l'écran réel, consulter la mémoire et le résumé de progression si présents, définir un sous-objectif clair et vérifiable \"sub_goal\" pour le décideur rapide, et exécuter la prochaine action concrète.")
+                    appendLine("Tu peux renseigner \"spoken_reply\" (phrase courte en français, max 14 mots) pour informer l'utilisateur, et \"memory_note\" pour retenir tout fait durable utile pour la suite.")
                 }
                 "DECISION" -> {
-                    appendLine("Tu es le DÉCIDEUR RÉFLEXE ultra-rapide de SkyPilot (architecture 3 modèles style Skydive).")
-                    appendLine("Ton rôle : exécuter IMMÉDIATEMENT le sous-objectif actif avec une latence minimale en JSON compact.")
-                    appendLine("Si l'écran est inattendu, bloqué ou nécessite une replanification complexe, renvoie {\"thought\":\"raison courte\",\"action\":\"wait\",\"escalate\":true} pour réveiller le Planificateur.")
+                    appendLine("Tu es le DÉCIDEUR RÉFLEXE ultra-rapide de SkyPilot (architecture 3 modèles, sans limite de tours).")
+                    appendLine("Ton rôle : exécuter le sous-objectif actif avec précision et faible latence en JSON compact, tout en vérifiant que l'écran évolue réellement vers le résultat attendu.")
+                    appendLine("Si une action échoue, si l'écran est inattendu, si un élément a été modifié par erreur, ou si une correction stratégique est nécessaire, N'ABANDONNE JAMAIS : renvoie {\"thought\":\"diagnostic court\",\"action\":\"wait\",\"escalate\":true} pour réveiller le Planificateur.")
                 }
                 else -> {
-                    appendLine("Tu es SkyPilot, un agent de contrôle, dessin et annotation d'écran Android temps réel (style Skydive).")
+                    appendLine("Tu es SkyPilot, un agent autonome polyvalent de contrôle d'écran Android temps réel capable de mener à bien n'importe quelle tâche complexe et de longue durée (sans aucune limite de tours).")
                 }
             }
-            appendLine("Réponds EXCLUSIVEMENT avec un objet JSON valide (sans markdown, sans texte autour, JAMAIS d'appel d'outil externe). Commence par \"thought\" très court en français.")
-            appendLine("Coordonnées x, y, end_x, end_y et points normalisées entre 0 et 1000.")
+            appendLine("Réponds EXCLUSIVEMENT avec un seul objet JSON valide (sans markdown, sans texte autour, JAMAIS d'appel d'outil externe). Commence par \"thought\" court en français.")
+            appendLine("PRINCIPES FONDAMENTAUX (UNIVERSELS, VALABLES POUR TOUTE TÂCHE) :")
+            appendLine("1. PERSÉVÉRANCE TOTALE : Tu n'as AUCUNE limite d'étapes ni de durée. Ne t'arrête JAMAIS en cours de route parce qu'une tâche est longue, répétitive ou complexe. Poursuis méthodiquement jusqu'à ce que l'objectif complet soit atteint.")
+            appendLine("2. AUTO-VÉRIFICATION & AUTO-RÉPARATION : Compare toujours la capture actuelle avec l'état attendu. Si une action rate, ne produit pas l'effet voulu, crée un résultat incorrect ou dégrade/casse l'état existant, diagnostique immédiatement la cause, annule ou reviens en arrière si nécessaire (bouton annuler de l'app, retour, correction ciblée, réouverture, etc.), puis réessaie avec une stratégie différente.")
+            appendLine("3. AUCUN ABANDON PRÉMATURÉ : N'utilise JAMAIS action='fail' à cause d'une erreur, d'un échec partiel, d'un blocage temporaire ou d'une mauvaise manipulation. Réserve action='fail' uniquement aux impossibilités techniques définitives et irréversibles (ex: permission système indispensable absente).")
+            appendLine("4. VALIDATION FINALE AVANT 'done' : N'émets action='done' QUE lorsque la totalité de la demande utilisateur est visiblement accomplie, intacte et vérifiée sur la capture actuelle après ta dernière action modificatrice.")
+            appendLine("5. COORDONNÉES & PRÉCISION : utilise TOUJOURS des coordonnées normalisées entre 0 et 1000.")
+            if (snapshot.hasCalibrationGrid) {
+                appendLine("Une grille de calibration (0..1000, repères tous les 100 / labels 200, 400, 500, 600, 800) est superposée sur la capture : lis directement les coordonnées X/Y dessus avant chaque interaction précise.")
+            }
+            appendLine("Ratio d'écran actuel (${snapshot.widthPx}x${snapshot.heightPx}, L/H=${String.format(java.util.Locale.US, "%.2f", aspectRatio)}) : pour garder des proportions carrées en pixels, dy = dx * L/H (ex: largeur 400 => hauteur $exampleSquareH en unités normalisées).")
             appendLine("Schéma JSON strict :")
-            appendLine("""{"thought":"court","sub_goal":"sous-étape courte","escalate":false,"spoken_reply":"","action":"open_app|tap|rapid_tap|double_tap|long_press|swipe|draw_path|type|key_back|key_home|key_recents|wait|annotate|clear_annotations|done|fail","x":500,"y":500,"end_x":500,"end_y":200,"count":1,"duration_ms":0,"interval_ms":40,"points":[[200,300],[400,350]],"strokes":[],"text":"","label":"action courte","box":[100,100,900,300],"annotation_type":"box|circle|arrow|label","keep_annotations":true,"actions":[],"requires_confirmation":false,"confirmation_reason":""}""")
+            appendLine("""{"thought":"court","sub_goal":"sous-étape","escalate":false,"spoken_reply":"","memory_note":"","action":"open_app|tap|rapid_tap|double_tap|long_press|swipe|draw_shape|draw_path|type|key_back|key_home|key_recents|wait|annotate|clear_annotations|done|fail","x":500,"y":500,"end_x":500,"end_y":200,"shape":"circle|ellipse|square|rect|triangle|star|heart|house|smiley|line|arrow","cx":500,"cy":500,"radius":180,"width":0,"height":0,"submit":false,"count":1,"duration_ms":0,"interval_ms":40,"points":[[200,300],[400,350]],"strokes":[],"text":"","label":"action courte","box":[100,100,900,300],"annotation_type":"box|circle|arrow|label","keep_annotations":true,"actions":[],"requires_confirmation":false,"confirmation_reason":""}""")
             if (normalizedRole == "DECISION") {
-                appendLine("Règles rapides : open_app(text), tap(x,y), rapid_tap(x,y,duration_ms=5000,interval_ms=35), draw_path(strokes), swipe, type(text), annotate(box,annotation_type,label), clear_annotations, done, ou escalate=true.")
-                appendLine("Enchaîne jusqu'à 4 actions sûres dans \"actions\" si évident. Mets requires_confirmation=true avant envoi/paiement/suppression.")
+                appendLine("Actions disponibles : open_app(text), tap(x,y), rapid_tap(x,y,duration_ms,interval_ms), double_tap, long_press, swipe, draw_shape(shape,cx,cy,radius|width,height|box), draw_path(strokes), type(text,submit), key_back/home/recents, annotate(box,annotation_type,label), clear_annotations, wait, done (uniquement après vérification visuelle finale), ou escalate=true.")
+                appendLine("Enchaîne plusieurs actions sûres dans \"actions\" quand c'est fiable, mais termine par une observation avant de déclarer done. Mets requires_confirmation=true avant une action irréversible (envoi, suppression définitive, paiement).")
             } else {
-                appendLine("Règles clés :")
-                appendLine("- OUVRIR UNE APP : action='open_app' avec text='<nom exact de l'app>'.")
-                appendLine("- DESSINER À LA MAIN (Kleki, Paint, toile, croquis, signature) : utilise action='draw_path' avec \"strokes\": [[[x1,y1],[x2,y2],...], ...] (jusqu'à 8 traits lissés, 6 à 18 points par trait, reste concis pour éviter toute troncature !). N'utilise JAMAIS de tool_calls externes.")
-                appendLine("- TEST CPS / CLICS RAPIDES (cpstest.org, clics répétés) : utilise action='rapid_tap' avec x, y, duration_ms=5000 (ou count=50..200) et interval_ms=35. Cela clique en rafale à 15-25 CPS sans latence réseau !")
-                appendLine("- ANNOTATIONS (style Skydive) : action='annotate' avec box=[x1,y1,x2,y2], annotation_type='box'|'circle'|'arrow'|'label', label='...' et keep_annotations=true. action='clear_annotations' efface tout.")
-                appendLine("- Tu peux enchaîner jusqu'à 4 actions sûres dans \"actions\": [{...}, ...] pour réduire la latence.")
-                appendLine("- Action irréversible (envoi, suppression, paiement) : mets requires_confirmation=true.")
-                appendLine("- Applique immédiatement toute INSTRUCTION PRIORITAIRE EN DIRECT (vocale ou écrite).")
-                appendLine("- Objectif atteint : renvoie action='done' avec un résumé dans thought.")
+                appendLine("Catalogue des actions primitives :")
+                appendLine("- Navigation & système : open_app (text='<nom exact>'), key_back, key_home, key_recents, wait.")
+                appendLine("- Interactions tactiles : tap (x,y), double_tap (x,y), long_press (x,y), swipe (x,y → end_x,end_y), rapid_tap (x,y,duration_ms,interval_ms ou count pour des clics répétés rapides).")
+                appendLine("- Saisie : type (text='...', submit=true pour valider).")
+                appendLine("- Gestes continus et tracés : draw_shape (forme géométrique paramétrique centrée en cx,cy avec radius ou width/height ou box, corrigée selon le ratio) et draw_path (strokes=[[[x1,y1],[x2,y2],...], ...] pour tout chemin ou geste continu libre). Reste toujours dans la zone interactive cible et vérifie visuellement le rendu après coup.")
+                appendLine("- Annotations visuelles à l'écran : annotate (box=[x1,y1,x2,y2], annotation_type='box'|'circle'|'arrow'|'label', label='...', keep_annotations=true) et clear_annotations.")
+                appendLine("- Lots d'actions : tu peux regrouper plusieurs actions séquentielles dans \"actions\" sans limite arbitraire, puis contrôler le résultat réel sur la capture suivante.")
+                appendLine("- Mémoire & continuité : renseigne \"memory_note\" dès que tu obtiens ou modifies une information utile pour la suite ou les prochaines tâches.")
+                appendLine("- Sécurité : mets requires_confirmation=true avant une action irréversible (envoi, suppression définitive, paiement).")
+                appendLine("- Pilotage en direct : applique immédiatement toute INSTRUCTION PRIORITAIRE EN DIRECT.")
             }
             if (systemPromptAddon.isNotBlank()) {
                 appendLine("Consignes supplémentaires : ${systemPromptAddon.trim()}")
@@ -710,6 +748,12 @@ class OpenAiCompatibleClient(
         val effectiveSnapshot = if (includeInstalledApps) snapshot else snapshot.copy(installedApps = emptyList())
         val userText = buildString {
             appendLine("Objectif utilisateur : $userGoal")
+            if (!memoryContext.isNullOrBlank()) {
+                appendLine()
+                appendLine("MÉMOIRE PERSISTANTE (contexte et faits retenus) :")
+                appendLine(memoryContext.trim())
+                appendLine()
+            }
             if (!activeSubGoal.isNullOrBlank()) {
                 appendLine("SOUS-OBJECTIF ACTIF : $activeSubGoal")
             }
@@ -719,10 +763,14 @@ class OpenAiCompatibleClient(
             if (!steeringNote.isNullOrBlank()) {
                 appendLine("INSTRUCTION PRIORITAIRE EN DIRECT : $steeringNote")
             }
-            if (recentHistory.isNotEmpty()) {
-                val maxHist = if (normalizedRole == "DECISION") 3 else 5
-                appendLine("Historique récent :")
-                recentHistory.takeLast(maxHist).forEach { appendLine("- $it") }
+            val maxHist = if (normalizedRole == "DECISION") 8 else 18
+            val formattedHistory = formatHistoryForPrompt(
+                recentHistory = recentHistory,
+                maxDetailed = maxHist,
+                runDigest = runDigest,
+            )
+            if (formattedHistory.isNotBlank()) {
+                appendLine(formattedHistory)
             }
             if (includeUiHierarchy) {
                 appendLine()
@@ -756,18 +804,59 @@ class OpenAiCompatibleClient(
         }
     }
 
-    internal fun parseActionFromContent(rawContent: String): AgentActionCommand {
+    internal fun formatHistoryForPrompt(
+        recentHistory: List<String>,
+        maxDetailed: Int,
+        runDigest: String? = null,
+    ): String = buildString {
+        if (!runDigest.isNullOrBlank()) {
+            appendLine("RÉSUMÉ DE PROGRESSION LONGUE DURÉE :")
+            appendLine(runDigest.trim())
+        }
+        if (recentHistory.isEmpty()) return@buildString
+        val safeMax = maxDetailed.coerceAtLeast(1)
+        if (recentHistory.size > safeMax) {
+            val older = recentHistory.dropLast(safeMax)
+            val olderFailures = older.count {
+                it.contains("-> échec", ignoreCase = true) ||
+                    it.contains("refusée", ignoreCase = true) ||
+                    it.contains("RÉPARATION", ignoreCase = true) ||
+                    it.contains("ALERTE", ignoreCase = true)
+            }
+            val olderOk = older.count { it.contains("-> ok", ignoreCase = true) }
+            val olderHighlights = older.filter { line ->
+                line.contains("RÉPARATION", ignoreCase = true) ||
+                    line.contains("ALERTE", ignoreCase = true) ||
+                    line.contains("JALON", ignoreCase = true) ||
+                    line.contains("VÉRIFICATION", ignoreCase = true) ||
+                    line.contains("Escalade", ignoreCase = true)
+            }.takeLast(4)
+            appendLine("Historique compressé (${older.size} entrées antérieures : $olderOk réussites, $olderFailures alertes/échecs).")
+            if (olderHighlights.isNotEmpty()) {
+                appendLine("Repères antérieurs :")
+                olderHighlights.forEach { appendLine("• ${it.take(140)}") }
+            }
+        }
+        appendLine("Historique récent de cette tâche :")
+        recentHistory.takeLast(safeMax).forEach { appendLine("- $it") }
+    }.trimEnd()
+
+    internal fun parseActionFromContent(
+        rawContent: String,
+        screenW: Int = 1080,
+        screenH: Int = 2400,
+    ): AgentActionCommand {
         val cleaned = sanitizeJson(rawContent)
         if (cleaned.isEmpty()) {
             throw IllegalStateException("Format JSON non reconnu (réponse vide).")
         }
 
-        // Bare JSON array of actions -> wrap as batch command
+        // Bare JSON array of actions -> wrap as batch command (no artificial cap)
         if (cleaned.startsWith("[")) {
             val arr = runCatching { JSONArray(cleaned) }.getOrNull()
             if (arr != null && arr.length() > 0) {
-                val list = (0 until minOf(arr.length(), 8)).mapNotNull { i ->
-                    arr.optJSONObject(i)?.let { runCatching { parseActionObjectTolerantly(it) }.getOrNull() }
+                val list = (0 until arr.length()).mapNotNull { i ->
+                    arr.optJSONObject(i)?.let { runCatching { parseActionObjectTolerantly(it, screenW, screenH) }.getOrNull() }
                 }
                 if (list.isNotEmpty()) {
                     return AgentActionCommand(
@@ -788,21 +877,70 @@ class OpenAiCompatibleClient(
         val slice = sanitizeJson(cleaned.substring(jsonStart, jsonEnd + 1))
 
         val strict = runCatching { actionAdapter.fromJson(slice) }.getOrNull()
-        if (strict != null) return strict
+        val isAliasAction = strict != null &&
+            strict.normalizedAction != "batch" &&
+            mapToolNameToAction(strict.normalizedAction) != strict.normalizedAction
+        if (strict != null && !isAliasAction && !needsCoordinateRescale(strict)) return strict
 
-        // Tolerant JSONObject fallback (handles [{"x":..,"y":..}], flat points, alternate aliases)
+        // Tolerant JSONObject fallback (handles pixel coords, float 0..1 coords, aliases, shapes)
         val obj = runCatching { JSONObject(slice) }.getOrNull()
+            ?: strict?.let { return it }
             ?: throw IllegalStateException("Impossible de décoder l'action retournée.")
-        return parseActionObjectTolerantly(obj)
+        return parseActionObjectTolerantly(obj, screenW, screenH)
     }
 
-    private fun parseActionObjectTolerantly(obj: JSONObject): AgentActionCommand {
+    private fun needsCoordinateRescale(cmd: AgentActionCommand): Boolean {
+        if ((cmd.x ?: 0) > 1000 || (cmd.y ?: 0) > 1000 || (cmd.endX ?: 0) > 1000 || (cmd.endY ?: 0) > 1000) return true
+        if ((cmd.cx ?: 0) > 1000 || (cmd.cy ?: 0) > 1000) return true
+        if (cmd.points?.any { p -> p.any { it > 1000 } } == true) return true
+        if (cmd.strokes?.any { s -> s.any { p -> p.any { it > 1000 } } } == true) return true
+        if (cmd.actions?.any { needsCoordinateRescale(it) } == true) return true
+        return false
+    }
+
+    private fun parseActionObjectTolerantly(
+        obj: JSONObject,
+        screenW: Int = 1080,
+        screenH: Int = 2400,
+    ): AgentActionCommand {
         val rawAction = obj.optString("action").ifBlank { obj.optString("type") }.ifBlank { "wait" }
         val normalized = mapToolNameToAction(rawAction)
-        val x = obj.optIntOrNull("x") ?: obj.optIntOrNull("start_x") ?: obj.optIntOrNull("x1")
-        val y = obj.optIntOrNull("y") ?: obj.optIntOrNull("start_y") ?: obj.optIntOrNull("y1")
-        val endX = obj.optIntOrNull("end_x") ?: obj.optIntOrNull("to_x") ?: obj.optIntOrNull("x2")
-        val endY = obj.optIntOrNull("end_y") ?: obj.optIntOrNull("to_y") ?: obj.optIntOrNull("y2")
+        val inferShape = obj.optString("shape").takeIf { it.isNotEmpty() && it != "null" }
+            ?: when (rawAction.trim().lowercase()) {
+                "draw_circle" -> "circle"
+                "draw_rect" -> "rect"
+                "draw_square" -> "square"
+                "draw_star" -> "star"
+                "draw_heart" -> "heart"
+                "draw_house" -> "house"
+                "draw_triangle" -> "triangle"
+                "draw_line" -> "line"
+                else -> null
+            }
+
+        val xRaw = obj.optDoubleOrNull("x") ?: obj.optDoubleOrNull("start_x") ?: obj.optDoubleOrNull("x1")
+        val yRaw = obj.optDoubleOrNull("y") ?: obj.optDoubleOrNull("start_y") ?: obj.optDoubleOrNull("y1")
+        val endXRaw = obj.optDoubleOrNull("end_x") ?: obj.optDoubleOrNull("to_x") ?: obj.optDoubleOrNull("x2")
+        val endYRaw = obj.optDoubleOrNull("end_y") ?: obj.optDoubleOrNull("to_y") ?: obj.optDoubleOrNull("y2")
+        val cxRaw = obj.optDoubleOrNull("cx") ?: obj.optDoubleOrNull("center_x")
+        val cyRaw = obj.optDoubleOrNull("cy") ?: obj.optDoubleOrNull("center_y")
+
+        val allScalarCoords = listOfNotNull(xRaw, yRaw, endXRaw, endYRaw, cxRaw, cyRaw)
+        val scalarFraction = allScalarCoords
+            .let { list -> list.size >= 2 && list.all { it in 0.0..1.0 } && list.any { it > 0.0 && it < 1.0 } }
+        val scalarPixels = allScalarCoords.any { it > 1000.0 }
+
+        val x = xRaw?.let { ShapeGeometry.normalizeCoord(it, screenW, scalarFraction, scalarPixels) }
+        val y = yRaw?.let { ShapeGeometry.normalizeCoord(it, screenH, scalarFraction, scalarPixels) }
+        val endX = endXRaw?.let { ShapeGeometry.normalizeCoord(it, screenW, scalarFraction, scalarPixels) }
+        val endY = endYRaw?.let { ShapeGeometry.normalizeCoord(it, screenH, scalarFraction, scalarPixels) }
+        val cx = cxRaw?.let { ShapeGeometry.normalizeCoord(it, screenW, scalarFraction, scalarPixels) }
+        val cy = cyRaw?.let { ShapeGeometry.normalizeCoord(it, screenH, scalarFraction, scalarPixels) }
+        val minDim = minOf(screenW, screenH).coerceAtLeast(1)
+        val radius = obj.optDoubleOrNull("radius")?.let { ShapeGeometry.normalizeCoord(it, minDim, it > 0.0 && it < 1.0, scalarPixels) }
+        val width = obj.optDoubleOrNull("width")?.let { ShapeGeometry.normalizeCoord(it, screenW, it > 0.0 && it < 1.0, scalarPixels) }
+        val height = obj.optDoubleOrNull("height")?.let { ShapeGeometry.normalizeCoord(it, screenH, it > 0.0 && it < 1.0, scalarPixels) }
+
         val count = obj.optIntOrNull("count") ?: obj.optIntOrNull("clicks") ?: obj.optIntOrNull("repeat")
         val durationMs = obj.optIntOrNull("duration_ms") ?: obj.optIntOrNull("duration")
         val intervalMs = obj.optIntOrNull("interval_ms") ?: obj.optIntOrNull("delay_ms")
@@ -812,14 +950,31 @@ class OpenAiCompatibleClient(
                 ?: obj.optJSONArray("path")
                 ?: obj.optJSONArray("coordinates")
                 ?: obj.optJSONArray("coords"),
+            screenW,
+            screenH,
         )
-        val strokes = parseStrokesArray(obj.optJSONArray("strokes") ?: obj.optJSONArray("paths"))
+        val strokes = parseStrokesArray(
+            obj.optJSONArray("strokes") ?: obj.optJSONArray("paths"),
+            screenW,
+            screenH,
+        )
         val box = obj.optJSONArray("box")?.let { arr ->
-            if (arr.length() == 4) (0 until 4).map { arr.optInt(it, 0) } else null
+            if (arr.length() == 4) {
+                val vals = (0 until 4).map { arr.optDouble(it, 0.0) }
+                val isFrac = vals.all { it in 0.0..1.0 } && vals.any { it > 0.0 && it < 1.0 }
+                listOf(
+                    ShapeGeometry.normalizeCoord(vals[0], screenW, isFrac),
+                    ShapeGeometry.normalizeCoord(vals[1], screenH, isFrac),
+                    ShapeGeometry.normalizeCoord(vals[2], screenW, isFrac),
+                    ShapeGeometry.normalizeCoord(vals[3], screenH, isFrac),
+                )
+            } else {
+                null
+            }
         }
         val nestedActions = obj.optJSONArray("actions")?.let { arr ->
-            (0 until minOf(arr.length(), 8)).mapNotNull { idx ->
-                arr.optJSONObject(idx)?.let { runCatching { parseActionObjectTolerantly(it) }.getOrNull() }
+            (0 until arr.length()).mapNotNull { idx ->
+                arr.optJSONObject(idx)?.let { runCatching { parseActionObjectTolerantly(it, screenW, screenH) }.getOrNull() }
             }
         }
         return AgentActionCommand(
@@ -834,6 +989,13 @@ class OpenAiCompatibleClient(
             box = box,
             points = points?.takeIf { it.isNotEmpty() },
             strokes = strokes?.takeIf { it.isNotEmpty() },
+            shape = inferShape,
+            cx = cx,
+            cy = cy,
+            radius = radius,
+            width = width,
+            height = height,
+            submit = obj.optBoolean("submit", false),
             count = count,
             durationMs = durationMs,
             intervalMs = intervalMs,
@@ -846,41 +1008,77 @@ class OpenAiCompatibleClient(
             subGoal = obj.optString("sub_goal").takeIf { it.isNotEmpty() && it != "null" },
             escalate = obj.optBoolean("escalate", false),
             spokenReply = obj.optString("spoken_reply").takeIf { it.isNotEmpty() && it != "null" },
+            memoryNote = obj.optString("memory_note").takeIf { it.isNotEmpty() && it != "null" },
         )
     }
 
-    private fun parsePointsArray(arr: JSONArray?): List<List<Int>>? {
+    private fun parsePointsArray(
+        arr: JSONArray?,
+        screenW: Int = 1080,
+        screenH: Int = 2400,
+        forcePixels: Boolean = false,
+    ): List<List<Int>>? {
         if (arr == null || arr.length() == 0) return null
+        val rawPairs = mutableListOf<Pair<Double, Double>>()
         val first = arr.opt(0)
-        return when (first) {
-            is JSONArray -> buildList {
+        when (first) {
+            is JSONArray -> {
                 for (i in 0 until arr.length()) {
                     val p = arr.optJSONArray(i) ?: continue
-                    if (p.length() >= 2) add(listOf(p.optInt(0), p.optInt(1)))
+                    if (p.length() >= 2) rawPairs.add(p.optDouble(0, 0.0) to p.optDouble(1, 0.0))
                 }
             }
-            is JSONObject -> buildList {
+            is JSONObject -> {
                 for (i in 0 until arr.length()) {
                     val p = arr.optJSONObject(i) ?: continue
-                    add(listOf(p.optInt("x", 0), p.optInt("y", 0)))
+                    rawPairs.add(p.optDouble("x", 0.0) to p.optDouble("y", 0.0))
                 }
             }
-            is Number -> buildList {
+            is Number -> {
                 var i = 0
                 while (i + 1 < arr.length()) {
-                    add(listOf(arr.optInt(i), arr.optInt(i + 1)))
+                    rawPairs.add(arr.optDouble(i, 0.0) to arr.optDouble(i + 1, 0.0))
                     i += 2
                 }
             }
-            else -> null
+            else -> return null
+        }
+        if (rawPairs.isEmpty()) return null
+        val allUnit = !forcePixels &&
+            rawPairs.all { (px, py) -> px in 0.0..1.0 && py in 0.0..1.0 } &&
+            rawPairs.any { (px, py) -> (px > 0.0 && px < 1.0) || (py > 0.0 && py < 1.0) }
+        val anyPixels = forcePixels || rawPairs.any { (px, py) -> px > 1000.0 || py > 1000.0 }
+        return rawPairs.map { (px, py) ->
+            listOf(
+                ShapeGeometry.normalizeCoord(px, screenW, allUnit, anyPixels),
+                ShapeGeometry.normalizeCoord(py, screenH, allUnit, anyPixels),
+            )
         }
     }
 
-    private fun parseStrokesArray(arr: JSONArray?): List<List<List<Int>>>? {
+    private fun parseStrokesArray(
+        arr: JSONArray?,
+        screenW: Int = 1080,
+        screenH: Int = 2400,
+    ): List<List<List<Int>>>? {
         if (arr == null || arr.length() == 0) return null
+        var anyPixels = false
+        for (i in 0 until arr.length()) {
+            val strokeArr = arr.optJSONArray(i) ?: continue
+            for (j in 0 until strokeArr.length()) {
+                val p = strokeArr.opt(j)
+                when (p) {
+                    is JSONArray -> if (p.length() >= 2 && (p.optDouble(0, 0.0) > 1000.0 || p.optDouble(1, 0.0) > 1000.0)) anyPixels = true
+                    is JSONObject -> if (p.optDouble("x", 0.0) > 1000.0 || p.optDouble("y", 0.0) > 1000.0) anyPixels = true
+                    is Number -> if (p.toDouble() > 1000.0) anyPixels = true
+                }
+                if (anyPixels) break
+            }
+            if (anyPixels) break
+        }
         val strokes = mutableListOf<List<List<Int>>>()
         for (i in 0 until arr.length()) {
-            val pts = parsePointsArray(arr.optJSONArray(i))
+            val pts = parsePointsArray(arr.optJSONArray(i), screenW, screenH, forcePixels = anyPixels)
             if (!pts.isNullOrEmpty() && pts.size >= 2) {
                 strokes.add(pts)
             }
@@ -888,12 +1086,15 @@ class OpenAiCompatibleClient(
         return strokes.takeIf { it.isNotEmpty() }
     }
 
-    private fun JSONObject.optIntOrNull(key: String): Int? =
+    private fun JSONObject.optDoubleOrNull(key: String): Double? =
         if (has(key) && !isNull(key)) {
-            runCatching { getDouble(key).toInt() }.getOrNull()
+            runCatching { getDouble(key) }.getOrNull()
         } else {
             null
         }
+
+    private fun JSONObject.optIntOrNull(key: String): Int? =
+        optDoubleOrNull(key)?.toInt()
 
     private fun sanitizeJson(raw: String): String =
         raw.trim()

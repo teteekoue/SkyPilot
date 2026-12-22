@@ -73,6 +73,7 @@ fun ModelsScreen(
     settings: AgentSettings,
     hasKeyForProfile: (String) -> Boolean,
     maskKeyForProfile: (String) -> String,
+    isSecretKeyForProfile: (String) -> Boolean = { false },
     onAddProfile: () -> Unit,
     onEditProfile: (ModelProfileEntity) -> Unit,
     onSetActive: (String) -> Unit,
@@ -138,12 +139,12 @@ fun ModelsScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Configurez vos clés sur l'appareil",
+                                text = "Aucune clé détectée",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
-                                text = "Aucune clé n'est embarquée dans l'APK. Saisissez celles de vos fournisseurs ci-dessous (chiffrées via Android Keystore).",
+                                text = "Définissez ARENA_API_KEY, GROQ_API_KEY ou OPENROUTER_API_KEY dans le panneau Secrets d'AI Studio, ou saisissez une clé manuellement ci-dessous.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -226,6 +227,7 @@ fun ModelsScreen(
                             profiles = profiles,
                             hasKeyForProfile = hasKeyForProfile,
                             maskKeyForProfile = maskKeyForProfile,
+                            isSecretKeyForProfile = isSecretKeyForProfile,
                             onSelectProvider = { onSelectRoleProvider(HarnessRoleKind.PLANNER, it) },
                             onPickModel = { onPickRoleModel(HarnessRoleKind.PLANNER, plannerProfile) },
                             onConfigureKey = { onEditProfile(plannerProfile) },
@@ -233,7 +235,7 @@ fun ModelsScreen(
 
                         HarnessRoleCard(
                             badge = "2 · Décision (Réflexe rapide)",
-                            description = "Exécute chaque clic, dessin ou rafale avec faible latence.",
+                            description = "Exécute chaque action avec faible latence.",
                             icon = Icons.Filled.Bolt,
                             accent = SkyCyan,
                             role = HarnessRoleKind.DECISION,
@@ -242,6 +244,7 @@ fun ModelsScreen(
                             profiles = profiles,
                             hasKeyForProfile = hasKeyForProfile,
                             maskKeyForProfile = maskKeyForProfile,
+                            isSecretKeyForProfile = isSecretKeyForProfile,
                             onSelectProvider = { onSelectRoleProvider(HarnessRoleKind.DECISION, it) },
                             onPickModel = { onPickRoleModel(HarnessRoleKind.DECISION, decisionProfile) },
                             onConfigureKey = { onEditProfile(decisionProfile) },
@@ -258,6 +261,7 @@ fun ModelsScreen(
                             profiles = profiles,
                             hasKeyForProfile = hasKeyForProfile,
                             maskKeyForProfile = maskKeyForProfile,
+                            isSecretKeyForProfile = isSecretKeyForProfile,
                             onSelectProvider = { onSelectRoleProvider(HarnessRoleKind.VOICE, it) },
                             onPickModel = { onPickRoleModel(HarnessRoleKind.VOICE, voiceProfile) },
                             onConfigureKey = { onEditProfile(voiceProfile) },
@@ -320,6 +324,7 @@ fun ModelsScreen(
                             )
                             StatusPill(
                                 label = when {
+                                    hasKey && isSecretKeyForProfile(active.id) -> "Secret actif · ${maskKeyForProfile(active.id)}"
                                     hasKey -> "Clé active · ${maskKeyForProfile(active.id)}"
                                     !needsKey -> "Sans clé (local)"
                                     else -> "Clé API manquante"
@@ -414,7 +419,8 @@ fun ModelsScreen(
                         ) {
                             Text(
                                 text = when {
-                                    hasKey -> "Clé active · ${maskKeyForProfile(profile.id)}"
+                                    hasKey && isSecretKeyForProfile(profile.id) -> "Secret intégré · ${maskKeyForProfile(profile.id)}"
+                                    hasKey -> "Clé manuelle · ${maskKeyForProfile(profile.id)}"
                                     isLocal -> "Serveur local"
                                     else -> "Clé requise"
                                 },
@@ -474,6 +480,7 @@ private fun HarnessRoleCard(
     profiles: List<ModelProfileEntity>,
     hasKeyForProfile: (String) -> Boolean,
     maskKeyForProfile: (String) -> String,
+    isSecretKeyForProfile: (String) -> Boolean = { false },
     onSelectProvider: (ModelProfileEntity) -> Unit,
     onPickModel: () -> Unit,
     onConfigureKey: () -> Unit,
@@ -597,7 +604,8 @@ private fun HarnessRoleCard(
                         )
                         Text(
                             text = when {
-                                hasKey -> "${selectedProfile.name} · ${maskKeyForProfile(selectedProfile.id)}"
+                                hasKey && isSecretKeyForProfile(selectedProfile.id) -> "${selectedProfile.name} · secret intégré (${maskKeyForProfile(selectedProfile.id)})"
+                                hasKey -> "${selectedProfile.name} · clé manuelle (${maskKeyForProfile(selectedProfile.id)})"
                                 !needsKey -> "${selectedProfile.name} · local"
                                 else -> "${selectedProfile.name} · clé manquante"
                             },

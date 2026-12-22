@@ -74,3 +74,30 @@ interface AgentSessionDao {
     @Query("DELETE FROM agent_sessions")
     suspend fun clearAll()
 }
+
+@Dao
+interface AgentMemoryDao {
+    @Query("SELECT * FROM agent_memories ORDER BY CASE WHEN kind = 'FACT' THEN 0 ELSE 1 END, updatedAt DESC")
+    fun observeAll(): Flow<List<AgentMemoryEntity>>
+
+    @Query("SELECT COUNT(*) FROM agent_memories")
+    fun observeCount(): Flow<Int>
+
+    @Query("SELECT * FROM agent_memories WHERE kind = 'FACT' ORDER BY updatedAt DESC LIMIT :limit")
+    suspend fun getFacts(limit: Int = 20): List<AgentMemoryEntity>
+
+    @Query("SELECT * FROM agent_memories WHERE kind = 'EPISODE' ORDER BY updatedAt DESC LIMIT :limit")
+    suspend fun getRecentEpisodes(limit: Int = 20): List<AgentMemoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(memory: AgentMemoryEntity): Long
+
+    @Query("UPDATE agent_memories SET content = :content, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateContent(id: Long, content: String, updatedAt: Long)
+
+    @Query("DELETE FROM agent_memories WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM agent_memories")
+    suspend fun clearAll()
+}

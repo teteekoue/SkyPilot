@@ -74,6 +74,17 @@ fun ModelPickerSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
+            val trimmedQuery = query.trim()
+            if (trimmedQuery.isNotEmpty() && models.none { it.equals(trimmedQuery, ignoreCase = true) }) {
+                androidx.compose.material3.OutlinedButton(
+                    onClick = { onSelect(trimmedQuery) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Utiliser le modèle personnalisé : « $trimmedQuery »")
+                }
+            }
+
             when {
                 isLoading -> {
                     Box(

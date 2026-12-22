@@ -13,6 +13,7 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
+import com.example.agent.ShapeGeometry
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
@@ -71,7 +72,6 @@ class CursorOverlayView(context: Context) : View(context) {
     private val cursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.WHITE
-        setShadowLayer(12f * density, 0f, 3f * density, Color.argb(170, 56, 189, 248))
     }
 
     private val cursorStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -154,7 +154,7 @@ class CursorOverlayView(context: Context) : View(context) {
     private val labelRect = RectF()
 
     init {
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
+        // Hardware acceleration keeps the full-screen overlay silky-smooth during real-time canvas drawing.
     }
 
     fun applyConfig(config: CursorVisualConfig) {
@@ -176,8 +176,7 @@ class CursorOverlayView(context: Context) : View(context) {
         val r = Color.red(accentColor)
         val g = Color.green(accentColor)
         val b = Color.blue(accentColor)
-        cursorFillPaint.setShadowLayer(12f * density, 0f, 3f * density, Color.argb(175, r, g, b))
-        haloPaint.color = Color.argb(50, r, g, b)
+        haloPaint.color = Color.argb(62, r, g, b)
         annotationFillPaint.color = Color.argb(38, r, g, b)
         invalidate()
     }
@@ -222,15 +221,23 @@ class CursorOverlayView(context: Context) : View(context) {
                     drawTrailPath.reset()
                     val first = command.pointsPx.first()
                     drawTrailPath.moveTo(first.first, first.second)
-                    for (i in 1 until command.pointsPx.size - 1) {
-                        val curr = command.pointsPx[i]
-                        val next = command.pointsPx[i + 1]
-                        val mx = (curr.first + next.first) / 2f
-                        val my = (curr.second + next.second) / 2f
-                        drawTrailPath.quadTo(curr.first, curr.second, mx, my)
+                    if (command.pointsPx.size == 2 || ShapeGeometry.shouldUseExactPolyline(command.pointsPx)) {
+                        for (i in 1 until command.pointsPx.size) {
+                            val pt = command.pointsPx[i]
+                            drawTrailPath.lineTo(pt.first, pt.second)
+                        }
+                    } else {
+                        for (i in 1 until command.pointsPx.size - 1) {
+                            val curr = command.pointsPx[i]
+                            val next = command.pointsPx[i + 1]
+                            val mx = (curr.first + next.first) / 2f
+                            val my = (curr.second + next.second) / 2f
+                            drawTrailPath.quadTo(curr.first, curr.second, mx, my)
+                        }
+                        val lastPt = command.pointsPx.last()
+                        drawTrailPath.lineTo(lastPt.first, lastPt.second)
                     }
                     val last = command.pointsPx.last()
-                    drawTrailPath.lineTo(last.first, last.second)
                     animateDrawTrailFade()
                     animateCursorTo(last.first, last.second, command.label, fromX = first.first, fromY = first.second)
                 }

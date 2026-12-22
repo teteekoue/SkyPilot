@@ -16,13 +16,13 @@ import javax.crypto.spec.GCMParameterSpec
  * Hardware-backed AES-GCM vault storing user-entered API keys bound to the Android Keystore.
  * Keys are never written to Room, never backed up, and never logged.
  */
-class SecureKeyVault(context: Context) {
+open class SecureKeyVault(context: Context) {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     @Synchronized
-    fun saveApiKey(profileId: String, apiKey: String) {
+    open fun saveApiKey(profileId: String, apiKey: String) {
         val trimmed = apiKey.trim()
         if (trimmed.isEmpty()) {
             deleteApiKey(profileId)
@@ -41,7 +41,7 @@ class SecureKeyVault(context: Context) {
     }
 
     @Synchronized
-    fun getApiKey(profileId: String): String {
+    open fun getApiKey(profileId: String): String {
         val encoded = prefs.getString(keyFor(profileId), null) ?: return ""
         return runCatching {
             val payload = Base64.decode(encoded, Base64.NO_WRAP)
@@ -59,12 +59,12 @@ class SecureKeyVault(context: Context) {
     }
 
     @Synchronized
-    fun hasApiKey(profileId: String): Boolean {
+    open fun hasApiKey(profileId: String): Boolean {
         return !prefs.getString(keyFor(profileId), null).isNullOrEmpty()
     }
 
     @Synchronized
-    fun deleteApiKey(profileId: String) {
+    open fun deleteApiKey(profileId: String) {
         prefs.edit().remove(keyFor(profileId)).apply()
     }
 

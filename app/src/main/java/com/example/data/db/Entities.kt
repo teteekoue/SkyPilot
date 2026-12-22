@@ -62,3 +62,14 @@ data class AgentStepEntity(
     val errorMessage: String? = null,
     val timestamp: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "agent_memories")
+data class AgentMemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val kind: String, // "FACT" or "EPISODE"
+    val content: String,
+    val packageName: String = "",
+    val relatedPrompt: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)

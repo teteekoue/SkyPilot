@@ -18,9 +18,12 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.agent.ShapeGeometry
 import com.example.data.model.ScreenElement
 import com.example.data.model.ScreenSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -33,6 +36,8 @@ class SkyPilotAccessibilityService : AccessibilityService() {
 
     private var cachedAppNames: List<String> = emptyList()
     private var cachedAppNamesTimestampMs: Long = 0L
+    @Volatile
+    private var lastEventPackage: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -40,11 +45,21 @@ class SkyPilotAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // State is pulled on demand by the agent loop to keep CPU/battery usage minimal.
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString().orEmpty()
+            if (pkg.isNotBlank() && pkg != packageName && !pkg.startsWith("com.android.systemui")) {
+                lastEventPackage = pkg
+            }
+        }
     }
 
     override fun onInterrupt() {
-        AgentRuntimeBridge.onStopTaskFromOverlay?.invoke()
+        // Do NOT detach or kill the service on transient system interrupts.
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        AgentRuntimeBridge.detachAccessibilityService()
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
@@ -68,18 +83,23 @@ class SkyPilotAccessibilityService : AccessibilityService() {
     suspend fun captureSnapshot(
         includeScreenshot: Boolean,
         includeInstalledApps: Boolean = true,
+        drawCalibrationGrid: Boolean = true,
     ): ScreenSnapshot {
         val (widthPx, heightPx) = getScreenDimensions()
-        val root = rootInActiveWindow
-        val packageName = root?.packageName?.toString().orEmpty().ifBlank { "inconnu" }
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        val packageName = root?.packageName?.toString().orEmpty()
+            .ifBlank { lastEventPackage }
+            .ifBlank { "inconnu" }
         val elements = mutableListOf<ScreenElement>()
         if (root != null) {
-            collectNodes(root, widthPx, heightPx, elements, maxElements = 55)
+            collectNodes(root, widthPx, heightPx, elements, maxElements = 120)
+            recycleNodeCompat(root)
         }
-        val screenshot = if (includeScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            withTimeoutOrNull(2200L) { takeScreenshotBase64() }
+        val screenshotResult = if (includeScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            withTimeoutOrNull(3500L) { takeScreenshotBase64WithRetry(drawCalibrationGrid) }
+                ?: ScreenshotOutcome(null, "Délai de capture dépassé.")
         } else {
-            null
+            ScreenshotOutcome(null, null)
         }
         val apps = if (includeInstalledApps) {
             runCatching { listLaunchableAppNames() }.getOrDefault(emptyList())
@@ -91,10 +111,17 @@ class SkyPilotAccessibilityService : AccessibilityService() {
             heightPx = heightPx,
             packageName = packageName,
             elements = elements,
-            screenshotBase64Jpeg = screenshot,
+            screenshotBase64Jpeg = screenshotResult.base64,
             installedApps = apps,
+            screenshotError = screenshotResult.errorMessage,
+            hasCalibrationGrid = screenshotResult.base64 != null && drawCalibrationGrid,
         )
     }
+
+    private data class ScreenshotOutcome(
+        val base64: String?,
+        val errorMessage: String?,
+    )
 
     fun listLaunchableAppNames(forceRefresh: Boolean = false): List<String> {
         val now = System.currentTimeMillis()
@@ -197,13 +224,100 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         val childCount = node.childCount
         for (i in 0 until childCount) {
             if (out.size >= maxElements) break
-            collectNodes(node.getChild(i), screenW, screenH, out, maxElements)
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            collectNodes(child, screenW, screenH, out, maxElements)
+            recycleNodeCompat(child)
         }
     }
 
-    private suspend fun takeScreenshotBase64(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val softBitmap = suspendCancellableCoroutine<Bitmap?> { cont ->
+    @Suppress("DEPRECATION")
+    private fun recycleNodeCompat(node: AccessibilityNodeInfo?) {
+        if (node != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            runCatching { node.recycle() }
+        }
+    }
+
+    private suspend fun takeScreenshotBase64WithRetry(drawCalibrationGrid: Boolean): ScreenshotOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return ScreenshotOutcome(null, "Capture d'écran non supportée sur cette version Android.")
+        }
+        var lastErrorCode: Int? = null
+        // Temporarily hide SkyPilot's own overlay/orb so the model never clicks its own controls.
+        withContext(Dispatchers.Main.immediate) {
+            AgentRuntimeBridge.onSetOverlayHiddenForCapture?.invoke(true)
+        }
+        val softBitmap = try {
+            delay(38L)
+            var captured: Bitmap? = null
+            for (attempt in 0 until 2) {
+                val pair = captureRawBitmapOnce()
+                if (pair.first != null) {
+                    captured = pair.first
+                    lastErrorCode = null
+                    break
+                }
+                lastErrorCode = pair.second
+                if (pair.second == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && attempt == 0) {
+                    delay(300L)
+                    continue
+                }
+                break
+            }
+            captured
+        } finally {
+            // CRITICAL: NonCancellable ensures the overlay is ALWAYS restored even if
+            // withTimeoutOrNull cancels takeScreenshotBase64WithRetry mid-flight!
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                AgentRuntimeBridge.onSetOverlayHiddenForCapture?.invoke(false)
+            }
+        } ?: return ScreenshotOutcome(
+            base64 = null,
+            errorMessage = when (lastErrorCode) {
+                ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                    "Écran protégé (FLAG_SECURE : banque, mot de passe ou navigation privée). Utilisez uniquement la structure UI."
+                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+                    "Capture temporairement limitée par Android (réessaie juste après)."
+                null -> "Capture indisponible."
+                else -> "Échec capture d'écran (code Android $lastErrorCode)."
+            },
+        )
+
+        return withContext(Dispatchers.Default) {
+            val encoded = runCatching {
+                val maxDim = 1024f
+                val ratio = (maxDim / maxOf(softBitmap.width, softBitmap.height)).coerceAtMost(1f)
+                val scaled = if (ratio < 1f) {
+                    Bitmap.createScaledBitmap(
+                        softBitmap,
+                        (softBitmap.width * ratio).roundToInt().coerceAtLeast(1),
+                        (softBitmap.height * ratio).roundToInt().coerceAtLeast(1),
+                        true,
+                    ).also { softBitmap.recycle() }
+                } else {
+                    softBitmap
+                }
+                val annotated = if (drawCalibrationGrid) {
+                    ShapeGeometry.drawCalibrationGrid(scaled).also {
+                        if (it !== scaled) scaled.recycle()
+                    }
+                } else {
+                    scaled
+                }
+                val stream = ByteArrayOutputStream()
+                annotated.compress(Bitmap.CompressFormat.JPEG, 72, stream)
+                annotated.recycle()
+                Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+            }.getOrNull()
+            ScreenshotOutcome(
+                base64 = encoded,
+                errorMessage = if (encoded == null) "Impossible d'encoder la capture d'écran." else null,
+            )
+        }
+    }
+
+    private suspend fun captureRawBitmapOnce(): Pair<Bitmap?, Int?> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null to null
+        return suspendCancellableCoroutine { cont ->
             try {
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
@@ -218,39 +332,18 @@ class SkyPilotAccessibilityService : AccessibilityService() {
                                 wrapped?.recycle()
                                 soft
                             }.getOrNull()
-                            if (cont.isActive) cont.resume(copied)
+                            if (cont.isActive) cont.resume(copied to null)
                             else copied?.recycle()
                         }
 
                         override fun onFailure(errorCode: Int) {
-                            if (cont.isActive) cont.resume(null)
+                            if (cont.isActive) cont.resume(null to errorCode)
                         }
                     },
                 )
             } catch (_: Throwable) {
-                if (cont.isActive) cont.resume(null)
+                if (cont.isActive) cont.resume(null to -1)
             }
-        } ?: return null
-
-        return withContext(Dispatchers.Default) {
-            runCatching {
-                val maxDim = 640f
-                val ratio = (maxDim / maxOf(softBitmap.width, softBitmap.height)).coerceAtMost(1f)
-                val scaled = if (ratio < 1f) {
-                    Bitmap.createScaledBitmap(
-                        softBitmap,
-                        (softBitmap.width * ratio).roundToInt().coerceAtLeast(1),
-                        (softBitmap.height * ratio).roundToInt().coerceAtLeast(1),
-                        true,
-                    ).also { softBitmap.recycle() }
-                } else {
-                    softBitmap
-                }
-                val stream = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 55, stream)
-                scaled.recycle()
-                Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
-            }.getOrNull()
         }
     }
 
@@ -336,50 +429,62 @@ class SkyPilotAccessibilityService : AccessibilityService() {
 
     suspend fun performDrawPath(
         pointsPx: List<Pair<Float, Float>>,
-        durationMs: Long = 520L,
+        durationMs: Long? = null,
     ): Boolean {
-        if (pointsPx.size < 2) return false
+        val (w, h) = getScreenDimensions()
+        val maxX = (w - 2f).coerceAtLeast(2f)
+        val maxY = (h - 2f).coerceAtLeast(2f)
+        val clamped = pointsPx.map { (x, y) ->
+            x.coerceIn(2f, maxX) to y.coerceIn(2f, maxY)
+        }
+        val cleaned = ShapeGeometry.filterDuplicatePoints(clamped)
+        if (cleaned.size < 2) return false
         val path = Path()
-        val first = pointsPx.first()
-        path.moveTo(first.first.coerceAtLeast(1f), first.second.coerceAtLeast(1f))
-        if (pointsPx.size == 2) {
-            val end = pointsPx[1]
-            path.lineTo(end.first.coerceAtLeast(1f), end.second.coerceAtLeast(1f))
+        val exactPolyline = cleaned.size == 2 || ShapeGeometry.shouldUseExactPolyline(cleaned)
+        if (exactPolyline) {
+            val densified = ShapeGeometry.densifyPolyline(cleaned, maxSegmentPx = 26f)
+            val first = densified.first()
+            path.moveTo(first.first, first.second)
+            for (i in 1 until densified.size) {
+                val pt = densified[i]
+                path.lineTo(pt.first, pt.second)
+            }
         } else {
-            for (i in 1 until pointsPx.size - 1) {
-                val curr = pointsPx[i]
-                val next = pointsPx[i + 1]
+            val first = cleaned.first()
+            path.moveTo(first.first, first.second)
+            for (i in 1 until cleaned.size - 1) {
+                val curr = cleaned[i]
+                val next = cleaned[i + 1]
                 val mx = (curr.first + next.first) / 2f
                 val my = (curr.second + next.second) / 2f
-                path.quadTo(
-                    curr.first.coerceAtLeast(1f),
-                    curr.second.coerceAtLeast(1f),
-                    mx.coerceAtLeast(1f),
-                    my.coerceAtLeast(1f),
-                )
+                path.quadTo(curr.first, curr.second, mx, my)
             }
-            val last = pointsPx.last()
-            path.lineTo(last.first.coerceAtLeast(1f), last.second.coerceAtLeast(1f))
+            val last = cleaned.last()
+            path.lineTo(last.first, last.second)
         }
-        val clampedDuration = durationMs.coerceIn(140L, 4500L)
-        val stroke = GestureDescription.StrokeDescription(path, 0L, clampedDuration)
-        return dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build())
+        val optimalDuration = ShapeGeometry.computeOptimalStrokeDurationMs(cleaned, durationMs)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, optimalDuration)
+        return dispatchGestureAwait(
+            GestureDescription.Builder().addStroke(stroke).build(),
+            timeoutMs = optimalDuration + 2000L,
+        )
     }
 
     suspend fun performDrawStrokes(
         strokesPx: List<List<Pair<Float, Float>>>,
-        perStrokeDurationMs: Long = 460L,
+        perStrokeDurationMs: Long? = null,
         onStrokeStart: ((List<Pair<Float, Float>>) -> Unit)? = null,
     ): Int {
         var drawn = 0
-        for ((idx, stroke) in strokesPx.take(12).withIndex()) {
+        for ((idx, rawStroke) in strokesPx.withIndex()) {
+            val stroke = ShapeGeometry.filterDuplicatePoints(rawStroke)
             if (stroke.size < 2) continue
             onStrokeStart?.invoke(stroke)
             val ok = performDrawPath(stroke, perStrokeDurationMs)
             if (!ok) break
             drawn += 1
             if (idx < strokesPx.lastIndex) {
-                kotlinx.coroutines.delay(55L)
+                delay(45L)
             }
         }
         return drawn
@@ -400,7 +505,7 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         return dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    fun performTypeText(text: String): Boolean {
+    fun performTypeText(text: String, submit: Boolean = false): Boolean {
         val root = rootInActiveWindow ?: return false
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditable(root)
@@ -409,15 +514,28 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        val setOk = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        if (setOk) return true
+        var typed = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
 
-        // Fallback via clipboard paste
-        return runCatching {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("SkyPilot", text))
-            focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        }.getOrDefault(false)
+        if (!typed) {
+            // Fallback via clipboard paste while preserving the user's previous clipboard
+            typed = runCatching {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val previousClip = runCatching { clipboard.primaryClip }.getOrNull()
+                clipboard.setPrimaryClip(ClipData.newPlainText("SkyPilot", text))
+                val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (previousClip != null) {
+                    runCatching { clipboard.setPrimaryClip(previousClip) }
+                }
+                pasted
+            }.getOrDefault(false)
+        }
+
+        if (typed && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
+        }
+        return typed
     }
 
     fun performNavBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -434,27 +552,52 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private suspend fun dispatchGestureAwait(gesture: GestureDescription): Boolean =
+    private suspend fun dispatchGestureAwait(
+        gesture: GestureDescription,
+        timeoutMs: Long = 3500L,
+    ): Boolean = withTimeoutOrNull(timeoutMs) {
         suspendCancellableCoroutine { cont ->
-            val dispatched = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
+            val dispatched = runCatching {
+                dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null,
-            )
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null,
+                )
+            }.getOrDefault(false)
             if (!dispatched && cont.isActive) {
                 cont.resume(false)
             }
         }
+    } ?: false
 
     companion object {
         private const val APP_CACHE_TTL_MS = 30_000L
+
+        /**
+         * Returns true when SkyPilotAccessibilityService is enabled in Android System Settings,
+         * even if the OS momentarily unbound/killed its process.
+         */
+        fun isEnabledInSettings(context: Context): Boolean {
+            val enabledServices = runCatching {
+                Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                )
+            }.getOrNull().orEmpty()
+            if (enabledServices.isBlank()) return false
+            val target = "${context.packageName}/${SkyPilotAccessibilityService::class.java.name}"
+            val shortTarget = "${context.packageName}/.service.SkyPilotAccessibilityService"
+            return enabledServices.split(':').any {
+                it.equals(target, ignoreCase = true) || it.equals(shortTarget, ignoreCase = true)
+            }
+        }
     }
 }

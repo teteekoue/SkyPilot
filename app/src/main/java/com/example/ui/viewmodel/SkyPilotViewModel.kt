@@ -1,13 +1,18 @@
 package com.example.ui.viewmodel
 
+import android.Manifest
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.SkyPilotApp
+import com.example.data.db.AgentMemoryEntity
 import com.example.data.db.AgentSessionEntity
 import com.example.data.db.AgentStepEntity
 import com.example.data.db.ModelProfileEntity
@@ -17,6 +22,7 @@ import com.example.data.prefs.CursorColorPreset
 import com.example.service.AgentRuntimeBridge
 import com.example.service.AgentRuntimeState
 import com.example.service.FloatingAgentService
+import com.example.service.SkyPilotAccessibilityService
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +36,9 @@ import kotlinx.coroutines.launch
 data class PermissionSnapshot(
     val overlayGranted: Boolean = false,
     val accessibilityEnabled: Boolean = false,
+    val accessibilityEnabledInSettings: Boolean = false,
+    val batteryUnrestricted: Boolean = false,
+    val micGranted: Boolean = false,
 )
 
 enum class HarnessRoleKind { PLANNER, DECISION, VOICE }
@@ -69,6 +78,9 @@ class SkyPilotViewModel(application: Application) : AndroidViewModel(application
     val sessions: StateFlow<List<AgentSessionEntity>> = repo.sessions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val memories: StateFlow<List<AgentMemoryEntity>> = repo.memories
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val runtimeState: StateFlow<AgentRuntimeState> = AgentRuntimeBridge.state
 
     private val _permissions = MutableStateFlow(PermissionSnapshot())
@@ -98,11 +110,30 @@ class SkyPilotViewModel(application: Application) : AndroidViewModel(application
     fun refreshPermissions() {
         val ctx = getApplication<Application>()
         val overlayOk = Settings.canDrawOverlays(ctx)
-        val a11yConnected = AgentRuntimeBridge.state.value.isAccessibilityConnected
+        val a11yInSettings = SkyPilotAccessibilityService.isEnabledInSettings(ctx)
+        val a11yConnected = AgentRuntimeBridge.getAccessibilityService() != null ||
+            AgentRuntimeBridge.state.value.isAccessibilityConnected
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        val batteryOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
+            pm.isIgnoringBatteryOptimizations(ctx.packageName)
+        } else {
+            true
+        }
+        val micOk = ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
         _permissions.value = PermissionSnapshot(
             overlayGranted = overlayOk,
             accessibilityEnabled = a11yConnected,
+            accessibilityEnabledInSettings = a11yInSettings,
+            batteryUnrestricted = batteryOk,
+            micGranted = micOk,
         )
+        // If user expects the overlay active and it's granted, make sure the bubble service stays up
+        if (overlayOk && FloatingAgentService.isOverlayWanted(ctx) && !AgentRuntimeBridge.state.value.isOverlayActive) {
+            FloatingAgentService.start(ctx)
+        }
     }
 
     fun updateTaskDraft(text: String) {
@@ -135,6 +166,43 @@ class SkyPilotViewModel(application: Application) : AndroidViewModel(application
     fun launchAgent(onMinimizeRequested: () -> Unit) {
         viewModelScope.launch {
             val err = engine.startTaskWithSettings(_taskDraft.value, activeProfile.value, settings.value)
+            if (err != null) {
+                _bannerMessage.value = err
+            } else if (settings.value.autoMinimizeOnLaunch) {
+                onMinimizeRequested()
+            }
+        }
+    }
+
+    fun startOverlayMenu(onMinimizeRequested: (() -> Unit)? = null) {
+        val ctx = getApplication<Application>()
+        refreshPermissions()
+        if (!_permissions.value.overlayGranted) {
+            _bannerMessage.value = "Autorisez d'abord la superposition pour activer le menu flottant."
+            return
+        }
+        FloatingAgentService.start(ctx)
+        if (settings.value.autoMinimizeOnLaunch) {
+            onMinimizeRequested?.invoke()
+        }
+    }
+
+    fun stopOverlayMenu() {
+        val ctx = getApplication<Application>()
+        engine.stopCurrent()
+        FloatingAgentService.stop(ctx)
+    }
+
+    fun replayTaskFromHistory(prompt: String, onMinimizeRequested: () -> Unit) {
+        val ctx = getApplication<Application>()
+        refreshPermissions()
+        if (!_permissions.value.overlayGranted) {
+            _bannerMessage.value = "Autorisez la superposition pour relancer une tâche depuis le menu flottant."
+            return
+        }
+        FloatingAgentService.start(ctx)
+        viewModelScope.launch {
+            val err = engine.startTaskWithSettings(prompt, activeProfile.value, settings.value)
             if (err != null) {
                 _bannerMessage.value = err
             } else if (settings.value.autoMinimizeOnLaunch) {
@@ -185,10 +253,40 @@ class SkyPilotViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun openBatteryOptimizationSettings() {
+        val ctx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            }.onFailure {
+                runCatching {
+                    ctx.startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${ctx.packageName}"),
+                        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    )
+                }
+            }
+        }
+    }
+
     // --- Models ---
     fun getApiKey(profileId: String): String = repo.getApiKey(profileId)
+    fun getLocalApiKey(profileId: String): String = repo.getLocalApiKey(profileId)
+    fun isUsingSecretKey(profileId: String): Boolean = repo.isUsingSecretKey(profileId)
+    fun hasSecretKey(profileId: String): Boolean = repo.hasSecretKey(profileId)
+    fun maskSecretKey(profileId: String): String = repo.maskSecretKey(profileId)
     fun hasApiKey(profileId: String): Boolean = repo.hasApiKey(profileId)
     fun maskApiKey(profileId: String): String = repo.maskApiKey(profileId)
+    fun clearLocalApiKey(profileId: String) {
+        repo.clearApiKey(profileId)
+        _bannerMessage.value = "Clé manuelle supprimée — retour au secret intégré."
+    }
 
     fun clearModelFeedback() {
         _modelFeedback.value = ModelUiFeedback()
@@ -288,6 +386,36 @@ class SkyPilotViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repo.clearAllSessions()
             _bannerMessage.value = "Historique effacé."
+        }
+    }
+
+    // --- Persistent Memory ---
+    fun addMemoryFact(content: String) {
+        val clean = content.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            repo.saveFactMemory(clean)
+            _bannerMessage.value = "Souvenir ajouté à la mémoire."
+        }
+    }
+
+    fun updateMemory(id: Long, content: String) {
+        val clean = content.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            repo.updateMemory(id, clean)
+            _bannerMessage.value = "Souvenir mis à jour."
+        }
+    }
+
+    fun deleteMemory(id: Long) {
+        viewModelScope.launch { repo.deleteMemory(id) }
+    }
+
+    fun clearAllMemories() {
+        viewModelScope.launch {
+            repo.clearAllMemories()
+            _bannerMessage.value = "Mémoire de l'agent effacée."
         }
     }
 
@@ -436,4 +564,6 @@ class SkyPilotViewModel(application: Application) : AndroidViewModel(application
     fun setStepDelayMs(ms: Int) = viewModelScope.launch { prefs.setStepDelayMs(ms) }
     fun setIncludeUiHierarchy(enabled: Boolean) = viewModelScope.launch { prefs.setIncludeUiHierarchy(enabled) }
     fun setAutoMinimizeOnLaunch(enabled: Boolean) = viewModelScope.launch { prefs.setAutoMinimizeOnLaunch(enabled) }
+    fun setMemoryEnabled(enabled: Boolean) = viewModelScope.launch { prefs.setMemoryEnabled(enabled) }
+    fun setCalibrationGridEnabled(enabled: Boolean) = viewModelScope.launch { prefs.setCalibrationGridEnabled(enabled) }
 }
